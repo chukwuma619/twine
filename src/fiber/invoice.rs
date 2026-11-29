@@ -180,6 +180,8 @@ impl InvoiceRpc for HttpFiber {
             final_tlc_expiry_delta_ms,
             expires_at_ms: super::invoice_expires_at_ms(body)?,
             has_udt: super::invoice_has_udt(body),
+            payee: super::invoice_attr_pubkey(body, "payee_public_key")?,
+            trampoline_hint: super::invoice_attr_pubkey(body, "trampoline_route_hint")?,
         })
     }
 }

@@ -27,9 +27,9 @@ The operator can coordinate the book and a published solver, but cannot settle l
 
 ## How a trade works
 
-Someone posts CKB for sale. Someone else takes a slice and includes a Fiber invoice that should receive the CKB. The daemon creates a hold invoice under that invoice's payment hash and does not learn the preimage. The seller pays the hold from their own node. The daemon then asks Fiber whether that invoice has a route, using `send_payment` with `dry_run: true`. That check builds a path and does not send the payment or reveal the preimage. Fiat instructions appear only when a route comes back. If it does not, the trade stays `awaiting-route` until the buyer sends the same invoice again. The buyer sends fiat directly, then marks it sent. That report is recorded even if the route disappeared after the bank transfer; routing recovery then moves to `awaiting-invoice` separately. The seller releases. The daemon pays the buyer's invoice, learns the preimage from that payment, and settles the hold. If the trade does not finish, Fiber's timelock returns the CKB to the seller. Published fiat and payout deadlines follow the inbound channel claim delay and the buyer invoice's required lock time.
+Someone posts CKB for sale and the account the buyer should pay. One trade can be open on that post. Someone else takes a slice and includes a Fiber invoice that should receive the CKB. The daemon creates a hold invoice under that invoice's payment hash, for the trade amount plus the Fiber routing budget, and does not learn the preimage. The seller pays that larger hold from their own node. The buyer's invoice stays the trade amount. The daemon then asks Fiber whether that invoice has a route, using `send_payment` with `dry_run: true`. That check builds a path and does not send the payment or reveal the preimage. Fiat instructions appear only when a route comes back. If it does not, the trade stays `awaiting-route` until the buyer sends the same invoice again. The buyer sends fiat directly, then marks it sent. That report is recorded even if the route disappeared after the bank transfer; routing recovery then moves to `awaiting-invoice` separately. The seller releases. The daemon pays the buyer's invoice, learns the preimage from that payment, and settles the hold. If the trade does not finish, Fiber's timelock returns the CKB to the seller. Published fiat and payout deadlines follow the inbound channel claim delay and the buyer invoice's required lock time.
 
-Either party can cancel while the hold is still unpaid. After it locks, cancel is refused and the coins wait for settle or the timelock. Either party can open a dispute when `TWINE_SOLVER` is set. The node announcement publishes that solver and a 4-hour decision time. The solver can award the buyer, refund the seller when the buyer did not pay (`buyer-unpaid`), or record `fiat-owed` when the fiat arrived and the CKB still cannot be delivered. A buyer award or `fiat-owed` requires this trade's chat, sealed to the solver. The app encrypts that transcript to the solver's pubkey. The daemon stores the ciphertext so it can resend it, and cannot read it. The long-term chat key stays on the phone. A `fiat-sent` click does not create `fiat-owed`. It is written when the seller releases into a path that still cannot deliver CKB after fiat arrived, or when the solver records it. A decision after Fiber can no longer start the payout still writes that record, and the CKB returns to the seller. If fiat was marked sent and neither the seller nor the solver decides before the 4-hour window ends, the daemon publishes `unresolved` and refuses a later release. That record is not `buyer-unpaid` and not `fiat-owed`, and a later decision does not replace it. The Fiber refund still happens. A dispute opened before fiat is marked sent still ends at the fiat deadline. A fiat-sent click during a dispute starts the same release clock and leaves the dispute open. An instance with no solver says so on the payment screen before the buyer pays.
+Either party can cancel while the hold is still unpaid. After it locks, cancel is refused and the coins wait for settle or the timelock. Either party can open a dispute when `TWINE_SOLVER` is set. The node announcement publishes that solver and a 4-hour decision time. The solver can award the buyer, refund the seller when the buyer did not pay (`buyer-unpaid`), or record `fiat-owed` when the fiat arrived and the CKB still cannot be delivered. A buyer award or `fiat-owed` requires this trade's chat key, sealed to the solver. The app derives that key from the two account keys and the trade id, then encrypts the key to the solver's pubkey. The daemon stores that ciphertext so it can resend it, and cannot read the chat. The solver decrypts the key and reads the signed kind `4243` messages. The account keys stay on the phone. A `fiat-sent` click does not by itself create `fiat-owed`. It is written when the seller releases into a path that still cannot deliver CKB after fiat arrived, when the solver records it, or when the 4-hour solver window ends with fiat marked sent and no decision. That last case treats the buyer's report as standing: the record is `fiat-owed`, a later decision does not replace it, and release is refused. The Fiber refund still happens. The solver cannot post, take, or swap the payout invoice. A replacement invoice has to name the same payee and trampoline as the hold. A dispute opened before fiat is marked sent still ends at the fiat deadline. A fiat-sent click during a dispute starts the same release clock and leaves the dispute open. An instance with no solver says so on the payment screen before the buyer pays.
 
 ### Trade phases
 
@@ -45,10 +45,10 @@ Also: `canceled` (hold still Open). Fiber reports `Expired` only for an unpaid `
 
 ## What it does today
 
-- Sell posts with a price, a local currency, and min and max. Partial takes are allowed, and several trades can be open on one post while CKB remains.
+- Sell posts with a price, a local currency, min and max, and the account the buyer pays. That account is stored on the order and sent in `waiting-fiat`. It is not on the public book. One trade can be open on a post.
 - Fiber hold invoices last 48 hours. An unpaid hold expires after 1 hour. The buyer can mark fiat sent only while a 2-hour release grace, a 4-hour solver window, and Fiber's routing time are still left. That routing time follows the inbound channel claim margin and the buyer invoice's lock, and is at least 30 minutes. After fiat is marked sent, the seller has 2 hours to release. If that grace passes, the buyer is told to open a dispute and seal this trade's chat to the solver.
 - If the buyer's invoice has no route when the hold locks, fiat stays closed (`awaiting-route`) until they paste that same invoice again. A dispute cannot open the release clock until fiat instructions were offered. A later routing failure after fiat was marked sent keeps the fiat report and waits in `awaiting-invoice`. An invoice with an expiry has to stay payable through the hold. An expired one cannot be replaced, so the hold refunds. If the seller had released, or the solver recorded that the fiat arrived, that refund also publishes a public `fiat-owed` record.
-- Disputes with sealed solver evidence. The daemon still cannot read the thread.
+- Disputes seal this trade's chat key for the solver. The daemon stores the ciphertext and still cannot read the thread.
 - Public order book (kind `31420`), Fiber node announcement with pubkey, listen addresses, optional solver, and solver window (kind `31421`), and public trade outcomes (kind `31422`).
 - SQLite for orders, trades, and processed events. The preimage is removed from the daemon database after settle; the watchtower copy remains for channel safety.
 - `twine-push`, which wakes a phone without putting trade content in the notification.
@@ -63,22 +63,20 @@ Items already live are not repeated here: hold escrow, the dry-run route gate, t
 
 ### 1. Unblock trades
 
-- **One open trade per ad.** The live book still takes several slices of one post while CKB remains. Close that race before adding markets.
 - **Hub capacity on kind `31421`.** From `list_channels`, payable CKB is `local_balance` minus `offered_tlc_balance`, and receivable CKB is `remote_balance` minus `received_tlc_balance`, on enabled channels and respecting one-way direction. Those TLC fields are the locked amount (`pending_tlcs` is the same money). This number is the hub’s own channels. A multi-hop path is a separate check. Add a short operator profile on the same event.
 - **A route check before anyone locks.** Document direct-channel vs multi-hop, and have the client read that published capacity before a take. Where the trader’s node can see the network, `graph_nodes` / `graph_channels` answer whether this node can reach the hub. Missing inbound on the buyer is the usual reason a trade sits in `awaiting-route`. The dry-run after the hold locks stays the gate that actually opens fiat.
-- **Per-rail payment catalog** on ads, first NGN bank transfer and USD Zelle, each with a maximum fiat window that still leaves the 2h release grace, the 4h solver window, and the Fiber routing buffer. The app already lets a seller type free-form instructions. The catalog puts the rail and the clock on the order.
+- **Per-rail payment catalog** on ads, first NGN bank transfer and USD Zelle, each with a maximum fiat window that still leaves the 2h release grace, the 4h solver window, and the Fiber routing buffer. A post already stores one account. The catalog adds the rail and the clock.
 
 ### 2. Trust and client
 
 The Flutter app already posts, takes, cancels, chats, attaches a receipt, opens a dispute, and stores the `nsec`. GitHub releases cover desktop and Android. Store listing is still open.
 
 - **Pick the key model before publishing more history.** Reputation mode keeps a stable identity key and signs each trade with a per-trade key. The record attaches when that identity is revealed. Privacy mode uses a fresh key per trade and shows a blank history. Kind `31422` has to name the key that owns the record.
-- **Publish successful settles** on kind `31422`. That kind is currently `fiat-owed`, `buyer-unpaid`, and `unresolved`.
-- **Aggregates in the client**, computed from those events: settled count, completion rate, median time to pay, median time to release. The events stay the source.
+- **Aggregates in the client**, computed from kind `31422`: settled count, completion rate, median time to pay, median time to release. The events stay the source.
 - **Solver mode** in twine-app, or a small solver-only build. The daemon already accepts `resolve`. The app cannot send it.
   - The solver `nsec` is a different key from any trading identity. Keystore, and screenshot blocking on key screens. A QR shows the solver `npub` to the hub operator.
   - One hub and its relays. Live pending disputes, take one case, and my disputes (in progress / closed). A content-free `twine-push` wake goes to every configured solver until someone takes the case, then a wake that it was taken.
-  - Chat with the buyer and the seller. Read sealed trade evidence when a party shares it. Receipt files follow the Blossom path below.
+  - Chat with the buyer and the seller. After a party seals this trade's chat key, fetch the kind `4243` events and decrypt them before awarding the buyer. Receipt files follow the Blossom path below.
   - Resolve with `award-buyer`, `buyer-unpaid`, or `fiat-owed`. A locked trade hold stays off `cancel_invoice`.
   - Optional read vs read-write: watch the queue, or award.
 - **Fill the app gaps:** filters, both clocks, the counterparty’s public record, hub capacity, and a QR for a Fiber invoice. App Store and Play Store listing. Chat, dispute-open, and the keystore stay as they are.
@@ -127,7 +125,6 @@ The daemon pays the buyer and watches the hold. A trampoline invoice is paid by 
 
 - **Relay failover**, and maker relay lists (NIP-65), so one dead relay does not hide the book.
 - **Receipt files on Blossom**, plus a short record the solver can read: amount, rail, reference, timestamps. The file bytes stay encrypted to the counterparty and, once a dispute is sealed, to the solver. NIP-96 stays unused.
-- **NIP-59 gift wrap** around kind `4242`, so a public relay does not show who sent which action. A gift wrap is signed by a one-time key, and a relay may require NIP-42 auth before it stores one. Support that auth when a chosen relay asks for it. The public book stays on public relays.
 - **Web Push**, still content-free, beside `twine-push`, for a browser that has no FCM token.
 - **External signers.** NIP-46 so the trading `nsec` can stay off the phone. NIP-07 on the web and NIP-55 on Android, so those clients need not embed an `nsec`. The platform keystore remains the default.
 - **Optional profile** (NIP-05 and kind `0`) linked from reputation mode. No KYC field.
@@ -152,13 +149,14 @@ Worth doing once people are actually trading. The hold stays one buyer-minted ha
 
 | Kind | Purpose |
 | --- | --- |
-| `4242` | NIP-44 encrypted actions and replies between traders and the daemon (`new-order`, `take`, `fiat-sent`, `release`, `dispute`, `resolve`, …). |
+| `1059` | NIP-59 gift wrap around a kind `4242` rumor. The rumor content is the action or reply. The wrap is signed by a one-time key. |
 | `31420` | Public addressable sell order. `d` tag is the order id. |
 | `31421` | Public Fiber node announcement. `d` tag is `fiber-node`. |
-| `31422` | Public trade outcome (`fiat-owed`, `buyer-unpaid`, `unresolved`). `d` tag is the trade id. |
+| `31422` | Public trade outcome (`settled`, `fiat-owed`, `buyer-unpaid`, `unresolved`). `d` tag is the trade id. |
 | `31423` | Public CKB/fiat rates. `d` tag is `ckb-rates`. |
+| `4243` | Trade chat. Signed by the sender. NIP-44 under a key derived for that trade. The `t` tag is the trade id. |
 
-Chat between traders is also NIP-44 encrypted end-to-end. The daemon is not a party to that conversation unless a dispute seals a transcript to the solver.
+Chat between traders is kind `4243`. The daemon is not a party to it. A dispute seals that trade's key to the solver, who can then read the original events and cannot post as either party.
 
 ## Architecture
 
@@ -190,7 +188,7 @@ Export these before `cargo run`. On a VPS, systemd loads the same variables. See
 
 ## Fiber channels
 
-The daemon pays the buyer's invoice. It does not open, fund, or rebalance a channel. Before fiat, it checks the route with Fiber `send_payment` `dry_run: true` (the call builds a path, stores no session, and sends no onion). A wallet that cannot receive gets its own inbound, then sends the same invoice again. Kind `31421` publishes this node's pubkey and listen addresses. Kind `31422` publishes a `fiat-owed` trade record when the CKB returns after the fiat had arrived, a `buyer-unpaid` record when the solver finds the buyer did not pay, and an `unresolved` record when the solver window ends with no decision.
+The daemon pays the buyer's invoice. It does not open, fund, or rebalance a channel. Before fiat, it checks the route with Fiber `send_payment` `dry_run: true` (the call builds a path, stores no session, and sends no onion). A wallet that cannot receive gets its own inbound, then sends the same invoice again. Kind `31421` publishes this node's pubkey and listen addresses. Kind `31422` publishes `settled` when the hold is settled, `fiat-owed` when the CKB returns after fiat was marked sent, and `buyer-unpaid` when the solver finds the buyer did not pay. The hold locks the trade amount plus the Fiber routing budget (`0.5%`, or `2%` for a trampoline invoice). The buyer invoice stays the trade amount. Routing budget that a direct channel does not spend stays in the hub channel.
 
 ## Develop
 

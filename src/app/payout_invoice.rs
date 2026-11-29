@@ -1,7 +1,7 @@
 use crate::engine::{Engine, cant_do};
 use crate::fiber::FiberRpc;
 use crate::types::Outbound;
-use crate::{Envelope, PayoutInvoicePayload, Phase};
+use crate::{Envelope, PayoutInvoicePayload, Phase, same_nostr};
 use anyhow::Result;
 
 pub(crate) async fn on_payout_invoice<F: FiberRpc + 'static>(
@@ -33,7 +33,7 @@ pub(crate) async fn on_payout_invoice<F: FiberRpc + 'static>(
     let Some(trade) = engine.db.get_trade(&trade_id)? else {
         return Ok(vec![cant_do(sender, Some(trade_id), "trade not found")]);
     };
-    if sender != trade.buyer_nostr {
+    if !same_nostr(sender, &trade.buyer_nostr) {
         return Ok(vec![cant_do(
             sender,
             Some(trade_id),

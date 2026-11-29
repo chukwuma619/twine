@@ -45,7 +45,7 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
     if actor == Actor::Solver && trade.outcome.is_some() {
         return Ok(vec![cant_do(sender, Some(trade_id), RECORD_ALREADY)]);
     }
-    // The missed window is already `unresolved`. A payout must not start in the gap
+    // The missed window is already `fiat-owed`. A payout must not start in the gap
     // before Fiber's routing deadline. A decision after that deadline still records
     // an outcome when none has been published.
     if actor == Actor::Solver && !window_closed && release_refusal(&trade, unix_now()).is_some() {
@@ -66,46 +66,36 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
             Winner::Buyer | Winner::FiatOwed => engine.record_fiat_owed(&trade, sender).await,
         };
     }
-    let supplied = payload
+    if payload
         .invoice
         .as_deref()
-        .map(str::trim)
-        .filter(|invoice| !invoice.is_empty())
-        .map(ToOwned::to_owned);
-    let has_invoice = supplied.is_some()
-        || trade
-            .payout_invoice
-            .as_deref()
-            .is_some_and(|invoice| !invoice.trim().is_empty());
+        .is_some_and(|invoice| !invoice.trim().is_empty())
+    {
+        return Ok(vec![cant_do(
+            sender,
+            Some(trade_id),
+            "the solver cannot replace the payout invoice",
+        )]);
+    }
+    let has_invoice = trade
+        .payout_invoice
+        .as_deref()
+        .is_some_and(|invoice| !invoice.trim().is_empty());
     match apply_resolve(phase, actor, winner, has_invoice, trade.chat_key_shared) {
         crate::Decision::Ok(Phase::Refunding) => match winner {
             Winner::Seller => engine.record_buyer_unpaid(&trade).await,
             Winner::Buyer | Winner::FiatOwed => engine.record_fiat_owed(&trade, sender).await,
         },
-        crate::Decision::Ok(Phase::Releasing) => {
-            if let Some(invoice) = &supplied {
-                let parsed = match engine.require_same_hold_hash(&trade, invoice).await? {
-                    Ok(parsed) => parsed,
-                    Err(reason) => return Ok(vec![cant_do(sender, Some(trade_id), &reason)]),
-                };
-                engine.db.set_payout_with_final_delta(
-                    &trade.id,
-                    invoice,
-                    None,
-                    parsed.final_tlc_expiry_delta_ms,
-                )?;
+        crate::Decision::Ok(Phase::Releasing) => match engine.start_release(&trade.id)? {
+            Ok(()) => {
+                engine.watch(&trade.id)?;
+                Ok(party_replies(
+                    &trade,
+                    Envelope::new(RELEASING).with_trade(&trade.id),
+                ))
             }
-            match engine.start_release(&trade.id)? {
-                Ok(()) => {
-                    engine.watch(&trade.id)?;
-                    Ok(party_replies(
-                        &trade,
-                        Envelope::new(RELEASING).with_trade(&trade.id),
-                    ))
-                }
-                Err(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
-            }
-        }
+            Err(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
+        },
         crate::Decision::Ok(_) => Ok(Vec::new()),
         crate::Decision::Reject(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
         crate::Decision::NoOp => Ok(Vec::new()),

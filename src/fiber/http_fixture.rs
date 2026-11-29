@@ -315,3 +315,67 @@ async fn a_missing_route_comes_back_as_an_rpc_error() {
     assert_envelope(&seen[0], "send_payment");
     assert_eq!(seen[0].body["params"][0]["dry_run"], true);
 }
+
+#[tokio::test]
+async fn trampoline_fee_cap_uses_the_fiber_amount() {
+    let mut payee = [0x22u8; 33];
+    payee[0] = 0x02;
+    let mut trampoline = [0x33u8; 33];
+    trampoline[0] = 0x03;
+    let invoice = super::hint::test_invoice::encode_hinted_invoice(
+        "fibt10000000000",
+        1_000,
+        &[0x11; 32],
+        None,
+        Some(86_400_000),
+        &payee,
+        0,
+        &trampoline,
+    );
+    let hinted = super::decode_hinted_invoice(&invoice).expect("hint");
+    let fiber_amount = 1_000_000u128;
+    let amount_hex = crate::hex_u128(fiber_amount);
+    let payment_hash = hinted.payment_hash.clone();
+    let payee_hex = hinted.payee.clone();
+    let trampoline_hex = hinted.trampoline_hint.clone();
+    let fixture = Fixture::serve(
+        move |request| match request["method"].as_str().unwrap_or("") {
+            "parse_invoice" => rpc_ok(json!({
+                "invoice": {
+                    "currency": "Fibt",
+                    "amount": amount_hex.clone(),
+                    "data": {
+                        "timestamp": "0x5",
+                        "payment_hash": payment_hash.clone(),
+                        "attrs": [
+                            { "hash_algorithm": "ckb_hash" },
+                            { "payee_public_key": payee_hex.clone() },
+                            { "trampoline_route_hint": trampoline_hex.clone() }
+                        ]
+                    }
+                }
+            })),
+            "send_payment" => rpc_ok(payment_result("Created", None)),
+            other => panic!("unexpected method {other}"),
+        },
+    );
+    let paid = fixture
+        .fiber()
+        .send_payment(&invoice, 60_000)
+        .await
+        .expect("pay");
+    assert_eq!(paid.status, "Created");
+    let seen = fixture.seen();
+    assert_eq!(seen.len(), 2);
+    assert_envelope(&seen[0], "parse_invoice");
+    assert_envelope(&seen[1], "send_payment");
+    let params = &seen[1].body["params"][0];
+    let capped = super::payment::send_payment_params(&invoice, 60_000, false, Some(fiber_amount))
+        .expect("cap");
+    let hrp = super::payment::send_payment_params(&invoice, 60_000, false, Some(10_000_000_000))
+        .expect("hrp cap");
+    assert_eq!(params["max_fee_amount"], capped["max_fee_amount"]);
+    assert_eq!(params["max_fee_rate"], capped["max_fee_rate"]);
+    assert_ne!(params["max_fee_amount"], hrp["max_fee_amount"]);
+    assert_eq!(params["invoice"], invoice);
+}

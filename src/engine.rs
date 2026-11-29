@@ -8,11 +8,12 @@ use crate::types::{Order, Trade};
 use crate::{
     Actor, CANCELED, CANT_DO, CantDoPayload, ClientAction, Decision, EXPIRED, Envelope,
     FIBER_POLL_SECS, INVOICE_EXPIRY_SECS, InvoiceStatus, NEED_ROUTE, NEW_INVOICE,
-    NewInvoicePayload, OUTCOME_BUYER_UNPAID, OUTCOME_FIAT_OWED, OUTCOME_UNRESOLVED, Outbound,
-    PAY_INVOICE, PayInvoicePayload, PayoutBudget, Phase, REFUNDING, RELEASE_DUE, ReleaseDuePayload,
-    SETTLED, SOLVER_WINDOW_SECS, TRADE_RECORD, TradeRecord, TradeRecordNotice, WAITING_FIAT,
-    WaitingFiatPayload, apply_clock, apply_expired, apply_release_failed, apply_release_succeeded,
-    apply_route_blocked, apply_route_failed_after_fiat, apply_route_ready, hold_secs_for_payout,
+    NewInvoicePayload, OUTCOME_BUYER_UNPAID, OUTCOME_FIAT_OWED, OUTCOME_SETTLED,
+    OUTCOME_UNRESOLVED, Outbound, PAY_INVOICE, PayInvoicePayload, PayoutBudget, Phase, REFUNDING,
+    RELEASE_DUE, ReleaseDuePayload, SETTLED, SOLVER_WINDOW_SECS, TRADE_RECORD, TradeRecord,
+    TradeRecordNotice, WAITING_FIAT, WaitingFiatPayload, apply_clock, apply_expired,
+    apply_release_failed, apply_release_succeeded, apply_route_blocked,
+    apply_route_failed_after_fiat, apply_route_ready, hold_lock_shannons, hold_secs_for_payout,
     invoice_payable_through, payout_budget, payout_invoice_must_last_secs, trade_actor, unix_now,
     unix_now_ms,
 };
@@ -55,6 +56,12 @@ impl<F> Clone for Engine<F> {
 }
 
 impl<F: FiberRpc + 'static> Engine<F> {
+    pub(crate) fn solver_is(&self, sender: &str) -> bool {
+        self.solver
+            .as_deref()
+            .is_some_and(|solver| solver.eq_ignore_ascii_case(sender.trim()))
+    }
+
     pub fn solver_pubkey(&self) -> Option<&str> {
         self.solver.as_deref()
     }
@@ -360,12 +367,12 @@ impl<F: FiberRpc + 'static> Engine<F> {
         };
         if let Some(done) = self.finish_returned_hold(&order, &trade, status).await? {
             if done.is_empty() && !refund.is_empty() {
-                let mut published = self.publish_unresolved_if_due(&trade)?;
+                let mut published = self.publish_fiat_owed_if_due(&trade)?;
                 published.append(&mut refund);
                 return Ok(published);
             }
             if done.is_empty() {
-                let unresolved = self.publish_unresolved_if_due(&trade)?;
+                let unresolved = self.publish_fiat_owed_if_due(&trade)?;
                 if !unresolved.is_empty() {
                     return Ok(unresolved);
                 }
@@ -373,11 +380,11 @@ impl<F: FiberRpc + 'static> Engine<F> {
             return Ok(done);
         }
         if !refund.is_empty() {
-            let mut published = self.publish_unresolved_if_due(&trade)?;
+            let mut published = self.publish_fiat_owed_if_due(&trade)?;
             published.append(&mut refund);
             return Ok(published);
         }
-        let unresolved = self.publish_unresolved_if_due(&trade)?;
+        let unresolved = self.publish_fiat_owed_if_due(&trade)?;
         if !unresolved.is_empty() {
             return Ok(unresolved);
         }
@@ -447,7 +454,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
                     published.append(&mut outbound);
                     outbound = published;
                 } else {
-                    let mut published = self.publish_unresolved_if_due(trade)?;
+                    let mut published = self.publish_fiat_owed_if_due(trade)?;
                     published.append(&mut outbound);
                     outbound = published;
                 }
@@ -729,6 +736,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
             OUTCOME_FIAT_OWED => TradeRecord::fiat_owed(trade, &order.fiat_currency),
             OUTCOME_BUYER_UNPAID => TradeRecord::buyer_unpaid(trade, &order.fiat_currency),
             OUTCOME_UNRESOLVED => TradeRecord::unresolved(trade, &order.fiat_currency),
+            OUTCOME_SETTLED => TradeRecord::settled(trade, &order.fiat_currency),
             _ => bail!("unknown trade outcome {outcome}"),
         };
         let mut outbound = party_replies(
@@ -743,12 +751,13 @@ impl<F: FiberRpc + 'static> Engine<F> {
         Ok(outbound)
     }
 
-    /// Fiat was marked sent, and neither the seller nor the solver decided before the window ended.
-    fn publish_unresolved_if_due(&self, trade: &Trade) -> Result<Vec<Outbound>> {
-        if !unresolved_due(trade, unix_now()) {
+    /// The buyer's report stands: publish `fiat-owed` and keep the CKB from being released later.
+    fn publish_fiat_owed_if_due(&self, trade: &Trade) -> Result<Vec<Outbound>> {
+        if !fiat_owed_timeout(trade, unix_now()) {
             return Ok(Vec::new());
         }
-        self.publish_outcome(trade, OUTCOME_UNRESOLVED)
+        self.db.set_fiat_acknowledged(&trade.id, true)?;
+        self.publish_outcome(trade, OUTCOME_FIAT_OWED)
     }
 
     /// After fiat-sent is recorded, check the route separately. A missing path moves the
@@ -824,6 +833,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
                         .with_payload(WaitingFiatPayload::from_trade(
                             &fresh,
                             &order.fiat_currency,
+                            &order.payment_details,
                         ))?,
                 ))
             }
@@ -1100,10 +1110,16 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 "payout invoice expires before the hold can be paid. It has to stay payable for {hours} hours, or have no expiry"
             )));
         }
+        let via_trampoline = crate::fiber::decode_hinted_invoice(invoice).is_ok();
+        let lock = match hold_lock_shannons(trade.shannons, via_trampoline) {
+            Ok(lock) => lock,
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        let budget = lock - trade.shannons;
         let created = match self
             .fiber
             .new_hold_invoice(
-                trade.shannons,
+                lock,
                 &parsed.payment_hash,
                 parsed.hash_algorithm,
                 &format!("twine {}", trade.id),
@@ -1138,6 +1154,8 @@ impl<F: FiberRpc + 'static> Engine<F> {
             created.invoice,
             created_at,
             hold_secs,
+            lock,
+            budget,
         )?))
     }
 
@@ -1170,6 +1188,33 @@ impl<F: FiberRpc + 'static> Engine<F> {
         }
         if let Err(reason) = payout_invoice_ok(&parsed, self.fiber.currency(), trade.shannons) {
             return Ok(Err(reason.into()));
+        }
+        if let Some(current) = trade
+            .payout_invoice
+            .as_deref()
+            .map(str::trim)
+            .filter(|invoice| !invoice.is_empty())
+            && current != invoice.trim()
+        {
+            let stored = match self.fiber.parse_invoice(current).await {
+                Ok(stored) => stored,
+                Err(error) => {
+                    return Ok(Err(format!("stored payout invoice rejected: {error}")));
+                }
+            };
+            if stored.payee.is_none()
+                || parsed.payee.is_none()
+                || !same_party(&stored.payee, &parsed.payee)
+            {
+                return Ok(Err(
+                    "a replacement invoice has to name the same payee as the hold".into(),
+                ));
+            }
+            if !same_party(&stored.trampoline_hint, &parsed.trampoline_hint) {
+                return Ok(Err(
+                    "this invoice uses a different trampoline than the hold".into(),
+                ));
+            }
         }
         let until_ms = trade
             .hold_expires_at_ms
@@ -1581,10 +1626,11 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 {
                     warn!(%error, trade_id = %trade.id, "delete preimage after settle");
                 }
-                Ok(party_replies(
-                    trade,
-                    Envelope::new(SETTLED).with_trade(&trade.id),
-                ))
+                let mut outbound =
+                    party_replies(trade, Envelope::new(SETTLED).with_trade(&trade.id));
+                let mut published = self.publish_outcome(trade, OUTCOME_SETTLED)?;
+                published.append(&mut outbound);
+                Ok(published)
             }
             other => bail!("invalid settle: {other:?}"),
         }
@@ -1769,12 +1815,16 @@ fn pay_invoice_replies(
     invoice: String,
     created_at: i64,
     hold_secs: u64,
+    lock_shannons: u128,
+    routing_budget_shannons: u128,
 ) -> Result<Vec<Outbound>> {
     let pay = Envelope::new(PAY_INVOICE)
         .with_trade(&trade.id)
         .with_payload(PayInvoicePayload {
             invoice,
             amount_shannons: trade.shannons.to_string(),
+            lock_shannons: lock_shannons.to_string(),
+            routing_budget_shannons: routing_budget_shannons.to_string(),
             order_id: order.id.clone(),
             seller_nostr: trade.seller_nostr.clone(),
             buyer_nostr: trade.buyer_nostr.clone(),
@@ -1796,6 +1846,14 @@ fn pay_invoice_replies(
 
 fn same_hash(left: &str, right: &str) -> bool {
     left.trim().eq_ignore_ascii_case(right.trim())
+}
+
+fn same_party(left: &Option<String>, right: &Option<String>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn payment_missing(error: &anyhow::Error) -> bool {
@@ -1885,7 +1943,7 @@ fn probe_from_error(error: &anyhow::Error) -> PayoutProbe {
 }
 
 /// The solver window ended after fiat was marked sent, and nobody decided.
-fn unresolved_due(trade: &Trade, now: i64) -> bool {
+fn fiat_owed_timeout(trade: &Trade, now: i64) -> bool {
     if trade.fiat_sent_at.is_none() || trade.fiat_acknowledged || trade.outcome.is_some() {
         return false;
     }
@@ -1957,6 +2015,13 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::Mutex as StdMutex;
 
+    fn marker(invoice: &str, key: &str) -> Option<String> {
+        invoice.split_whitespace().find_map(|piece| {
+            let (name, value) = piece.split_once('=')?;
+            (name == key).then(|| value.to_ascii_lowercase())
+        })
+    }
+
     struct FakeFiber {
         status: StdMutex<String>,
         removed: StdMutex<bool>,
@@ -1982,6 +2047,7 @@ mod tests {
         probe_error: StdMutex<Option<String>>,
         probe_preimage: StdMutex<bool>,
         udt: StdMutex<bool>,
+        hold_amount: StdMutex<u128>,
     }
 
     impl FakeFiber {
@@ -2012,6 +2078,7 @@ mod tests {
                 probe_error: StdMutex::new(None),
                 probe_preimage: StdMutex::new(false),
                 udt: StdMutex::new(false),
+                hold_amount: StdMutex::new(0),
             }
         }
     }
@@ -2020,7 +2087,7 @@ mod tests {
     impl InvoiceRpc for FakeFiber {
         async fn new_hold_invoice(
             &self,
-            _: u128,
+            amount: u128,
             payment_hash: &str,
             hash_algorithm: HashAlgorithm,
             _: &str,
@@ -2028,6 +2095,7 @@ mod tests {
             _: u64,
         ) -> Result<InvoiceCreated> {
             *self.hold_algorithm.lock().expect("hold algorithm") = hash_algorithm;
+            *self.hold_amount.lock().expect("hold amount") = amount;
             Ok(InvoiceCreated {
                 invoice: format!("hold-{payment_hash}"),
                 payment_hash: payment_hash.to_string(),
@@ -2074,6 +2142,8 @@ mod tests {
                 final_tlc_expiry_delta_ms: *self.final_delta_ms.lock().expect("final delta"),
                 expires_at_ms: *self.expires_at_ms.lock().expect("expires"),
                 has_udt: *self.udt.lock().expect("udt"),
+                payee: marker(invoice, "payee"),
+                trampoline_hint: marker(invoice, "trampoline"),
             })
         }
     }
@@ -2199,6 +2269,7 @@ mod tests {
             status: OrderStatus::Open.as_str().into(),
             hold_secs: crate::HOLD_SECS,
             reserved_shannons: 0,
+            payment_details: "0123456789".into(),
         })
         .unwrap();
         db.insert_trade(&Trade {
@@ -2251,6 +2322,7 @@ mod tests {
         assert_eq!(details.reference, "trade");
         assert_eq!(details.seller_nostr, "seller");
         assert_eq!(details.buyer_nostr, "buyer");
+        assert_eq!(details.payment_details, "0123456789");
         assert!(details.pay_by.is_some());
         assert!(details.release_by.is_none());
         let trade = engine.db.get_trade("trade").unwrap().unwrap();
@@ -3248,10 +3320,15 @@ mod tests {
         assert!(trade.fiat_acknowledged);
         let settled = engine.on_payout_status("trade").await.unwrap();
         assert!(replies_contain(&settled, SETTLED));
+        let record = settled.iter().find_map(|item| match item {
+            Outbound::TradeRecord(record) => Some(record.outcome.as_str()),
+            _ => None,
+        });
+        assert_eq!(record, Some(crate::OUTCOME_SETTLED));
     }
 
     #[tokio::test]
-    async fn a_missed_solver_window_publishes_unresolved_and_still_refunds() {
+    async fn a_missed_solver_window_publishes_fiat_owed() {
         let (engine, fiber) = fake_engine("Received");
         engine.on_hold_status("trade").await.unwrap();
         engine
@@ -3279,7 +3356,7 @@ mod tests {
             Outbound::TradeRecord(record) => Some(record.outcome.as_str()),
             _ => None,
         });
-        assert_eq!(record, Some(crate::OUTCOME_UNRESOLVED));
+        assert_eq!(record, Some(crate::OUTCOME_FIAT_OWED));
         assert!(replies_contain(&noted, crate::TRADE_RECORD));
         assert!(!replies_contain(&noted, REFUNDING));
         assert_eq!(
@@ -3294,7 +3371,7 @@ mod tests {
                 .unwrap()
                 .outcome
                 .as_deref(),
-            Some(crate::OUTCOME_UNRESOLVED)
+            Some(crate::OUTCOME_FIAT_OWED)
         );
         let late_release = engine
             .handle("seller", Envelope::new(RELEASE).with_trade("trade"))
@@ -3306,7 +3383,7 @@ mod tests {
             Phase::FiatSent.as_str()
         );
         assert!(
-            !engine
+            engine
                 .db
                 .get_trade("trade")
                 .unwrap()
@@ -3813,6 +3890,8 @@ mod tests {
             final_tlc_expiry_delta_ms: crate::MIN_TLC_EXPIRY_LIMIT_MS,
             expires_at_ms: None,
             has_udt: false,
+            payee: None,
+            trampoline_hint: None,
         };
         assert!(payout_invoice_ok(&invoice, "Fibt", 10).is_ok());
         assert!(payout_invoice_ok(&invoice, "Fibb", 10).is_err());
@@ -3940,11 +4019,24 @@ mod tests {
         *fiber.final_delta_ms.lock().unwrap() = crate::DEFAULT_FINAL_TLC_EXPIRY_DELTA_MS;
         *fiber.expires_at_ms.lock().unwrap() = None;
         let trade = engine.db.get_trade("trade").unwrap().unwrap();
-        engine
+        let outbound = engine
             .bind_buyer_hold(&trade, "buyer-invoice")
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(*fiber.hold_amount.lock().unwrap(), 100_500_000);
+        let pay: PayInvoicePayload = outbound
+            .iter()
+            .find_map(|item| match item {
+                Outbound::Reply { envelope, .. } if envelope.action == PAY_INVOICE => {
+                    Some(envelope.decode_payload().unwrap())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(pay.amount_shannons, "100000000");
+        assert_eq!(pay.lock_shannons, "100500000");
+        assert_eq!(pay.routing_budget_shannons, "500000");
         assert_eq!(
             engine.db.get_trade("trade").unwrap().unwrap().state,
             Phase::WaitingHold.as_str()
@@ -3967,6 +4059,99 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(rejected.contains("hash algorithm"));
+    }
+
+    #[tokio::test]
+    async fn a_replacement_invoice_cannot_change_the_payee() {
+        let (engine, _) = fake_engine("Received");
+        engine
+            .db
+            .set_payout("trade", "buyer-invoice payee=aa trampoline=bb", None)
+            .unwrap();
+        let trade = engine.db.get_trade("trade").unwrap().unwrap();
+        let other = engine
+            .require_same_hold_hash(&trade, "next payee=cc trampoline=bb")
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(other.contains("same payee"));
+        let hop = engine
+            .require_same_hold_hash(&trade, "next payee=aa trampoline=dd")
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(hop.contains("trampoline"));
+        let kept = engine
+            .require_same_hold_hash(&trade, "next payee=AA trampoline=bb")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.payee.as_deref(), Some("aa"));
+    }
+
+    #[tokio::test]
+    async fn the_solver_cannot_post_take_or_replace_the_invoice() {
+        let (engine, _) = fake_engine("Open");
+        let posted = engine
+            .handle(
+                "solver",
+                Envelope::new(NEW_ORDER)
+                    .with_payload(NewOrderPayload {
+                        side: "sell".into(),
+                        available_ckb: "10".into(),
+                        fiat_currency: "NGN".into(),
+                        price_per_ckb: "1000".into(),
+                        min: "1000".into(),
+                        max: "10000".into(),
+                        payment_details: "0123456789".into(),
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(cant_do_reason(&posted).contains("solver"));
+        let taken = engine
+            .handle(
+                "solver",
+                Envelope::new(TAKE)
+                    .with_payload(TakePayload {
+                        order_id: "order".into(),
+                        fiat_amount: "1000".into(),
+                        invoice: Some("buyer-invoice".into()),
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(cant_do_reason(&taken).contains("solver"));
+        engine
+            .db
+            .set_trade_state("trade", Phase::FiatSent.as_str())
+            .unwrap();
+        let redirected = engine
+            .handle(
+                "solver",
+                Envelope::new(RESOLVE)
+                    .with_trade("trade")
+                    .with_payload(ResolvePayload {
+                        winner: "buyer".into(),
+                        invoice: Some("other payee=cc".into()),
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(cant_do_reason(&redirected).contains("cannot replace"));
+        assert_eq!(
+            engine
+                .db
+                .get_trade("trade")
+                .unwrap()
+                .unwrap()
+                .payout_invoice
+                .as_deref(),
+            Some("buyer-invoice")
+        );
     }
 
     #[tokio::test]
@@ -4012,6 +4197,7 @@ mod tests {
                         price_per_ckb: "1000".into(),
                         min: "1000".into(),
                         max: "10000".into(),
+                        payment_details: "0123456789".into(),
                     })
                     .unwrap(),
             )
@@ -4025,6 +4211,7 @@ mod tests {
         assert_eq!(public.maker_nostr_pubkey, "seller");
         let published = serde_json::to_string(public).unwrap();
         assert!(!published.contains("maker_fiber_pubkey"));
+        assert!(!published.contains("0123456789"));
         assert_eq!(public.fiat_currency, "NGN");
         let order_id = public.order_id.clone();
 
@@ -4084,6 +4271,7 @@ mod tests {
         assert_eq!(details.fiat_currency, "NGN");
         assert_eq!(details.seller_nostr, "seller");
         assert_eq!(details.buyer_nostr, "buyer");
+        assert_eq!(details.payment_details, "0123456789");
         assert!(details.pay_by.is_some());
         assert!(details.release_by.is_none());
 
@@ -4472,6 +4660,7 @@ mod tests {
                         price_per_ckb: "1000".into(),
                         min: "1000".into(),
                         max: "10000".into(),
+                        payment_details: "0123456789".into(),
                     })
                     .unwrap(),
             )
@@ -4495,6 +4684,7 @@ mod tests {
                 status: OrderStatus::Open.as_str().into(),
                 hold_secs: 36 * 3_600,
                 reserved_shannons: 0,
+                payment_details: "0123456789".into(),
             })
             .unwrap();
         let taken = engine
@@ -4529,6 +4719,7 @@ mod tests {
                         price_per_ckb: "1000".into(),
                         min: "1000".into(),
                         max: "10000".into(),
+                        payment_details: "0123456789".into(),
                     })
                     .unwrap(),
             )
@@ -4552,6 +4743,7 @@ mod tests {
                         price_per_ckb: "1000".into(),
                         min: "1000".into(),
                         max: "10000".into(),
+                        payment_details: "0123456789".into(),
                     })
                     .unwrap(),
             )

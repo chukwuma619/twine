@@ -19,6 +19,7 @@ pub use watchtower::WatchtowerRpc;
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::{Value, json};
+use std::net::IpAddr;
 
 #[derive(Debug, Clone)]
 pub struct InvoiceCreated {
@@ -74,6 +75,8 @@ pub struct ParsedInvoice {
     pub final_tlc_expiry_delta_ms: u64,
     pub expires_at_ms: Option<i64>,
     pub has_udt: bool,
+    pub payee: Option<String>,
+    pub trampoline_hint: Option<String>,
 }
 
 pub trait FiberRpc: InvoiceRpc + WatchtowerRpc + PaymentRpc + NodeRpc {
@@ -100,6 +103,7 @@ impl HttpFiber {
         currency: impl Into<String>,
         biscuit: impl AsRef<str>,
     ) -> Result<Self> {
+        let url = require_rpc_url(&url.into())?;
         let token = biscuit.as_ref().trim();
         if token.is_empty() {
             bail!("TWINE_RPC_TOKEN is required");
@@ -107,7 +111,7 @@ impl HttpFiber {
         let auth = HeaderValue::from_str(&format!("Bearer {token}"))
             .context("TWINE_RPC_TOKEN is not a valid Authorization header value")?;
         Ok(Self {
-            url: url.into(),
+            url,
             currency: currency.into(),
             auth,
             http: reqwest::Client::new(),
@@ -148,6 +152,45 @@ impl HttpFiber {
             .get("result")
             .cloned()
             .ok_or_else(|| anyhow!("{method} returned no result"))
+    }
+}
+
+/// The biscuit is a bearer token. Plain HTTP is only allowed when the host is
+/// loopback, so a reachable `TWINE_RPC` cannot send it in the clear.
+pub fn require_rpc_url(url: &str) -> Result<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        bail!("TWINE_RPC is required");
+    }
+    let parsed = reqwest::Url::parse(url).context("TWINE_RPC is not a URL")?;
+    let host = parsed
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| anyhow!("TWINE_RPC is missing a host"))?;
+    match parsed.scheme() {
+        "https" => Ok(url.to_string()),
+        "http" if rpc_host_is_loopback(host) => Ok(url.to_string()),
+        "http" => bail!(
+            "TWINE_RPC over HTTP is only allowed on localhost (127.0.0.1, ::1, or localhost). Use https:// for any other host"
+        ),
+        _ => bail!("TWINE_RPC must be https or a localhost http URL"),
+    }
+}
+
+fn rpc_host_is_loopback(host: &str) -> bool {
+    let host = host.trim_matches(['[', ']']);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback(),
+        Ok(IpAddr::V6(ip)) => {
+            ip.is_loopback()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.is_loopback())
+        }
+        Err(_) => false,
     }
 }
 
@@ -241,6 +284,31 @@ fn hex_u64_value(value: &Value) -> Result<u64> {
     u64::from_str_radix(digits, 16).context("hex integer")
 }
 
+pub(crate) fn invoice_attr_pubkey(invoice: &Value, name: &str) -> Result<Option<String>> {
+    let Some(attrs) = invoice.pointer("/data/attrs").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let mut found = None;
+    for attr in attrs {
+        let Some(value) = attr.get(name).and_then(Value::as_str) else {
+            continue;
+        };
+        let key = value
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X")
+            .to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        if found.as_ref().is_some_and(|previous| previous != &key) {
+            bail!("invoice has conflicting {name}");
+        }
+        found = Some(key);
+    }
+    Ok(found)
+}
+
 pub(crate) fn invoice_has_udt(invoice: &Value) -> bool {
     let Some(attrs) = invoice.pointer("/data/attrs").and_then(Value::as_array) else {
         return false;
@@ -307,6 +375,11 @@ mod tests {
         let fiber = HttpFiber::new("http://127.0.0.1:8229", "Fibt", "abc.def").unwrap();
         assert_eq!(fiber.auth, "Bearer abc.def");
         assert!(HttpFiber::new("http://127.0.0.1:8229", "Fibt", "  ").is_err());
+        assert!(HttpFiber::new("http://localhost:8229", "Fibt", "abc.def").is_ok());
+        assert!(HttpFiber::new("http://[::1]:8229", "Fibt", "abc.def").is_ok());
+        assert!(HttpFiber::new("https://fiber.example:8229", "Fibt", "abc.def").is_ok());
+        assert!(HttpFiber::new("http://10.0.0.5:8229", "Fibt", "abc.def").is_err());
+        assert!(HttpFiber::new("http://fiber.example:8229", "Fibt", "abc.def").is_err());
     }
 
     #[test]

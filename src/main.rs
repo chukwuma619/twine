@@ -9,11 +9,11 @@ use twine_daemon::engine::Engine;
 use twine_daemon::fiber::{FiberNodeInfo, HttpFiber, NodeRpc, accept_node_pubkey};
 use twine_daemon::nostr::{
     accepted_relays, action_subscription_id, ckb_rates_event, connect, connected_relay_urls,
-    decrypt_action, ensure_action_subscription, fiber_node_event, public_order_event,
-    publish_ckb_rates, publish_outbounds, relays_with_everything, sender_hex, wake_disconnected,
+    ensure_action_subscription, fiber_node_event, open_action, public_order_event,
+    publish_ckb_rates, publish_outbounds, relays_with_everything, wake_disconnected,
 };
 use twine_daemon::price::{CkbPriceFeed, CkbRates};
-use twine_daemon::{CKB_RATE_POLL_SECS, Config, KIND_ACTION, Phase, SOLVER_WINDOW_SECS};
+use twine_daemon::{CKB_RATE_POLL_SECS, Config, Phase, SOLVER_WINDOW_SECS};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -74,7 +74,7 @@ async fn main() -> Result<()> {
         while let Some(notification) = notifications.next().await {
             match notification {
                 ClientNotification::Event { event, .. } => {
-                    if event.kind != Kind::from(KIND_ACTION) {
+                    if event.kind != Kind::GiftWrap {
                         continue;
                     }
                     if !event
@@ -88,8 +88,8 @@ async fn main() -> Result<()> {
                     if !engine.db.mark_event(&event_id)? {
                         continue;
                     }
-                    let envelope = match decrypt_action(&keys, &event) {
-                        Ok(envelope) => envelope,
+                    let opened = match open_action(&keys, &event) {
+                        Ok(opened) => opened,
                         Err(error) => {
                             warn!(%error, "rejecting event");
                             if let Err(unmark) = engine.db.unmark_event(&event_id) {
@@ -98,8 +98,7 @@ async fn main() -> Result<()> {
                             continue;
                         }
                     };
-                    let sender = sender_hex(&event);
-                    match engine.handle(&sender, envelope).await {
+                    match engine.handle(&opened.sender, opened.envelope).await {
                         Ok(outbound) => {
                             if let Err(error) = publish_outbounds(&client, &keys, &outbound).await {
                                 warn!(%error, "publish failed");

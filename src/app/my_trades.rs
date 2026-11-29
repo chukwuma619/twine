@@ -23,6 +23,7 @@ pub(crate) fn on_my_trades<F: FiberRpc + 'static>(
             &trade,
             &order.fiat_currency,
             hold_secs,
+            &order.payment_details,
         ));
     }
     Ok(vec![Outbound::Reply {

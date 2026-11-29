@@ -4,8 +4,9 @@
 //! (union id 10) in their invoices: the public node that reaches the private payee.
 //! The payout sends that invoice string. Fiber checks the signature, copies the
 //! payment secret, and reads the trampoline hop. This decoder does not build the
-//! payment. It only recognizes the hint so the fee cap and the hold length can
-//! be raised. The signature is not checked here.
+//! payment. It only recognizes the hint so the hold can be lengthened. The
+//! signature is not checked here, so the HRP amount is not a fee cap. Fiber's
+//! parsed amount is.
 
 use anyhow::{Result, anyhow, bail};
 use arcode::bitbit::{BitReader, MSB};

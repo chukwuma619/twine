@@ -1,7 +1,8 @@
 use crate::engine::{Engine, cant_do};
 use crate::fiber::FiberRpc;
+use crate::nostr::canonical_party;
 use crate::types::{Outbound, Trade};
-use crate::{Envelope, Phase, Side, TakePayload, apply_take, unix_now};
+use crate::{Envelope, Phase, Side, TakePayload, apply_take, same_nostr, unix_now};
 use anyhow::{Result, anyhow};
 use uuid::Uuid;
 
@@ -14,13 +15,20 @@ pub(crate) async fn on_take<F: FiberRpc + 'static>(
         Ok(payload) => payload,
         Err(_) => return Ok(vec![cant_do(sender, None, "invalid take payload")]),
     };
+    if engine.solver_is(sender) {
+        return Ok(vec![cant_do(
+            sender,
+            None,
+            "the solver cannot post or take",
+        )]);
+    }
     let Some(order) = engine.db.get_order(&payload.order_id)? else {
         return Ok(vec![cant_do(sender, None, "order not found")]);
     };
     if !order.is_open() {
         return Ok(vec![cant_do(sender, None, "order is not open")]);
     }
-    if sender == order.maker_nostr {
+    if same_nostr(sender, &order.maker_nostr) {
         return Ok(vec![cant_do(
             sender,
             None,
@@ -52,7 +60,8 @@ pub(crate) async fn on_take<F: FiberRpc + 'static>(
         return Ok(vec![cant_do(sender, None, "payout invoice is required")]);
     };
     let trade_id = Uuid::new_v4().to_string();
-    let (seller_nostr, buyer_nostr) = (order.maker_nostr.clone(), sender.to_string());
+    let (seller_nostr, buyer_nostr) =
+        (canonical_party(&order.maker_nostr), canonical_party(sender));
     let created_at = unix_now();
     let trade = Trade {
         id: trade_id.clone(),

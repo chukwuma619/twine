@@ -5,7 +5,7 @@ use crate::{
     KIND_ORDER, KIND_TRADE_RECORD,
 };
 use anyhow::{Context, Result, bail};
-use nostr::nips::nip44::{self, Version};
+use nostr::nips::nip59::{GiftWrapBuilder, UnwrappedGift};
 use nostr_sdk::prelude::*;
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -109,7 +109,7 @@ fn is_action_filter(filter: &Filter, daemon: &PublicKey) -> bool {
     filter
         .kinds
         .as_ref()
-        .is_some_and(|kinds| kinds.contains(&Kind::from(KIND_ACTION)))
+        .is_some_and(|kinds| kinds.contains(&Kind::GiftWrap))
         && filter.extract_public_keys().contains(daemon)
 }
 
@@ -157,13 +157,43 @@ pub async fn ensure_action_subscription(client: &Client, daemon: PublicKey) -> R
 }
 
 pub fn action_filter(daemon: PublicKey) -> Filter {
-    Filter::new().kind(Kind::from(KIND_ACTION)).pubkey(daemon)
+    Filter::new().kind(Kind::GiftWrap).pubkey(daemon)
 }
 
-pub fn decrypt_action(keys: &Keys, event: &Event) -> Result<Envelope> {
+pub struct OpenedAction {
+    pub sender: String,
+    pub envelope: Envelope,
+}
+
+/// Lowercase hex for a party id. Accepts hex or npub. Anything else is kept
+/// trimmed so tests and already-stored labels still round-trip.
+pub fn canonical_party(value: &str) -> String {
+    let trimmed = value.trim();
+    PublicKey::parse(trimmed)
+        .map(|key| key.to_hex())
+        .unwrap_or_else(|_| trimmed.to_string())
+}
+
+/// Unwrap a NIP-59 gift wrap. The rumor is kind 4242 and its content is the envelope.
+pub fn open_action(keys: &Keys, event: &Event) -> Result<OpenedAction> {
     event.verify()?;
-    let plaintext = nip44::decrypt(keys.secret_key(), &event.pubkey, event.content.as_str())?;
-    Ok(serde_json::from_str(&plaintext)?)
+    if event.kind != Kind::GiftWrap {
+        bail!("action is not a gift wrap");
+    }
+    let gift = UnwrappedGift::from_gift_wrap(keys, event)?;
+    if gift.rumor.kind != Kind::from(KIND_ACTION) {
+        bail!("gift wrap is not an action");
+    }
+    Ok(OpenedAction {
+        sender: canonical_party(&gift.sender.to_hex()),
+        envelope: serde_json::from_str(&gift.rumor.content)?,
+    })
+}
+
+fn seal_reply(keys: &Keys, recipient: PublicKey, envelope: &Envelope) -> Result<Event> {
+    let rumor = EventBuilder::new(Kind::from(KIND_ACTION), serde_json::to_string(envelope)?)
+        .finalize_unsigned(keys.public_key());
+    Ok(GiftWrapBuilder::new(recipient, rumor).finalize(keys)?)
 }
 
 pub async fn publish_outbounds(client: &Client, keys: &Keys, outbound: &[Outbound]) -> Result<()> {
@@ -171,11 +201,7 @@ pub async fn publish_outbounds(client: &Client, keys: &Keys, outbound: &[Outboun
         match item {
             Outbound::Reply { to, envelope } => {
                 let recipient = PublicKey::parse(to)?;
-                let json = serde_json::to_string(envelope)?;
-                let ciphertext = nip44::encrypt(keys.secret_key(), &recipient, json, Version::V2)?;
-                let event = EventBuilder::new(Kind::from(KIND_ACTION), ciphertext)
-                    .tag(Tag::public_key(recipient))
-                    .finalize(keys)?;
+                let event = seal_reply(keys, recipient, envelope)?;
                 publish_event(client, &event).await?;
             }
             Outbound::PublicOrder(order) => {
@@ -371,6 +397,34 @@ mod tests {
             ]),
             vec!["wss://b".to_string()]
         );
+    }
+
+    #[test]
+    fn gift_wrap_round_trip_hides_the_sender() {
+        let daemon = Keys::generate();
+        let trader = Keys::generate();
+        let envelope = Envelope::new(crate::TAKE);
+        let rumor = EventBuilder::new(
+            Kind::from(KIND_ACTION),
+            serde_json::to_string(&envelope).unwrap(),
+        )
+        .finalize_unsigned(trader.public_key());
+        let wrap = GiftWrapBuilder::new(daemon.public_key(), rumor)
+            .finalize(&trader)
+            .unwrap();
+        assert_eq!(wrap.kind, Kind::GiftWrap);
+        assert_ne!(wrap.pubkey, trader.public_key());
+        let opened = open_action(&daemon, &wrap).unwrap();
+        assert_eq!(opened.sender, trader.public_key().to_hex());
+        assert_eq!(opened.envelope.action, crate::TAKE);
+        let reply = seal_reply(&daemon, trader.public_key(), &envelope).unwrap();
+        let back = open_action(&trader, &reply).unwrap();
+        assert_eq!(back.sender, daemon.public_key().to_hex());
+        let hex = trader.public_key().to_hex();
+        let npub = trader.public_key().to_bech32().unwrap();
+        assert_eq!(canonical_party(&hex.to_uppercase()), hex);
+        assert_eq!(canonical_party(&format!("  {npub}  ")), hex);
+        assert_eq!(canonical_party("seller"), "seller");
     }
 
     #[test]

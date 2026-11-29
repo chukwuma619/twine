@@ -1,6 +1,7 @@
 use crate::constant::{
     DEFAULT_DB_PATH, DEV_INVOICE_CURRENCY, MAINNET_INVOICE_CURRENCY, TESTNET_INVOICE_CURRENCY,
 };
+use crate::fiber::require_rpc_url;
 use anyhow::{Context, Result, bail};
 use nostr_sdk::prelude::PublicKey;
 use std::path::PathBuf;
@@ -39,7 +40,8 @@ impl Config {
         if relays.is_empty() {
             bail!("TWINE_RELAYS must list at least one relay");
         }
-        let rpc_url = std::env::var("TWINE_RPC").context("TWINE_RPC is required")?;
+        let rpc_url =
+            require_rpc_url(&std::env::var("TWINE_RPC").context("TWINE_RPC is required")?)?;
         let rpc_token = std::env::var("TWINE_RPC_TOKEN")
             .context("TWINE_RPC_TOKEN is required")?
             .trim()

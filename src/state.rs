@@ -1,10 +1,16 @@
 use crate::types::{Actor, Decision, InvoiceStatus, Phase};
 
+/// Hex and bech32 pubkeys compare independent of case. Stored rows and gift-wrap
+/// senders have disagreed on case; `my-trades` already folds case in SQL.
+pub fn same_nostr(left: &str, right: &str) -> bool {
+    left.trim().eq_ignore_ascii_case(right.trim())
+}
+
 /// The poster owns the order. Only they can cancel it before someone takes it.
 pub fn order_actor(maker: &str, solver: Option<&str>, sender: &str) -> Actor {
-    if sender == maker {
+    if same_nostr(sender, maker) {
         Actor::Maker
-    } else if solver == Some(sender) {
+    } else if solver.is_some_and(|solver| same_nostr(sender, solver)) {
         Actor::Solver
     } else {
         Actor::Other
@@ -13,11 +19,11 @@ pub fn order_actor(maker: &str, solver: Option<&str>, sender: &str) -> Actor {
 
 /// Seller locks and releases. Buyer marks fiat sent and names the payout invoice.
 pub fn trade_actor(seller: &str, buyer: &str, solver: Option<&str>, sender: &str) -> Actor {
-    if sender == seller {
+    if same_nostr(sender, seller) {
         Actor::Seller
-    } else if sender == buyer {
+    } else if same_nostr(sender, buyer) {
         Actor::Buyer
-    } else if solver == Some(sender) {
+    } else if solver.is_some_and(|solver| same_nostr(sender, solver)) {
         Actor::Solver
     } else {
         Actor::Other
@@ -391,6 +397,18 @@ mod tests {
         );
         assert_eq!(
             trade_actor("seller", "buyer", Some("s"), "s"),
+            Actor::Solver
+        );
+        assert_eq!(
+            trade_actor("AbCDEF", "0123ab", Some("SOLVER"), "abcdef"),
+            Actor::Seller
+        );
+        assert_eq!(
+            trade_actor("AbCDEF", "0123ab", Some("SOLVER"), "0123AB"),
+            Actor::Buyer
+        );
+        assert_eq!(
+            trade_actor("AbCDEF", "0123ab", Some("SOLVER"), "solver"),
             Actor::Solver
         );
     }

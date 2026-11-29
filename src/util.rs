@@ -16,12 +16,53 @@ pub fn unix_now_ms() -> i64 {
     unix_now() * 1000
 }
 
-/// Claim margin from the inbound channel's `tlc_expiry_delta`, floored at Fiber's default.
+/// Fiber can fail a received TLC once the channel delta plus the channel-check
+/// interval remains. The claim margin stops there so a payout cannot start after that.
 pub fn claim_margin_ms(channel_tlc_expiry_delta_ms: Option<u64>) -> u64 {
     let delay = channel_tlc_expiry_delta_ms.unwrap_or(crate::FIBER_TLC_EXPIRY_DELAY_MS);
     delay
         .saturating_add(crate::FIBER_CHECK_CHANNELS_MS)
         .max(crate::CLAIM_MARGIN_MS)
+}
+
+/// Extra shannons locked on the hold so the hub can pay Fiber's routing fee.
+/// Unused budget on a direct channel stays in the hub's channel. There is no second hop.
+pub fn routing_budget_shannons(principal: u128, fee_per_thousand: u64) -> u128 {
+    if principal == 0 || fee_per_thousand == 0 {
+        return 0;
+    }
+    principal
+        .saturating_mul(u128::from(fee_per_thousand))
+        .div_ceil(1_000)
+}
+
+/// Hold amount: the buyer's principal plus the routing budget for this invoice.
+pub fn hold_lock_shannons(principal: u128, via_trampoline: bool) -> Result<u128> {
+    let rate = if via_trampoline {
+        crate::TRAMPOLINE_MAX_FEE_RATE
+    } else {
+        crate::MAX_FEE_RATE
+    };
+    principal
+        .checked_add(routing_budget_shannons(principal, rate))
+        .context("hold amount overflows")
+}
+
+pub fn normalize_payment_details(value: &str) -> Result<String, &'static str> {
+    let details = value.trim();
+    if details.is_empty() {
+        return Err("payment details are required");
+    }
+    if details.chars().count() > crate::MAX_PAYMENT_DETAILS_CHARS {
+        return Err("payment details are too long");
+    }
+    if details
+        .chars()
+        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    {
+        return Err("payment details contain an unsupported character");
+    }
+    Ok(details.to_string())
 }
 
 /// When the trade's clocks treat the hold as ending. A seller paying over many hops can
@@ -396,6 +437,10 @@ mod tests {
         );
         assert!(long < short);
         let slow_channel = claim_margin_ms(Some(8 * 60 * 60 * 1000));
+        assert_eq!(
+            slow_channel,
+            8 * 60 * 60 * 1000 + crate::FIBER_CHECK_CHANNELS_MS
+        );
         assert!(slow_channel > crate::CLAIM_MARGIN_MS);
         assert!(
             payout_deadline_secs(expires_at_ms, slow_channel, crate::MIN_TLC_EXPIRY_LIMIT_MS)
@@ -594,6 +639,7 @@ pub(crate) mod support {
                         price_per_ckb: "1000".into(),
                         min: "1000".into(),
                         max: "10000".into(),
+                        payment_details: "0123456789".into(),
                     })
                     .unwrap(),
             )

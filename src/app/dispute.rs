@@ -8,7 +8,13 @@ use serde::{Deserialize, Serialize};
 
 const MAX_EVIDENCE: usize = 32;
 const MAX_BLOB_CHARS: usize = 100_000;
-const MIN_NIP44: usize = 1 + 32 + 34 + 32;
+/// version || nonce || ciphertext || mac.
+const NIP44_HEADER: usize = 1 + 32;
+const NIP44_MAC: usize = 32;
+/// ChaCha20 body: 2-byte plaintext length, then padding that is a multiple of 32.
+const NIP44_LENGTH_PREFIX: usize = 2;
+const MIN_CIPHERTEXT: usize = NIP44_LENGTH_PREFIX + 32;
+const MIN_NIP44: usize = NIP44_HEADER + MIN_CIPHERTEXT + NIP44_MAC;
 const MAX_NIP44: usize = 80_000;
 
 const SEND_CHAT: &str = "send this trade's chat to the solver. The receipt cannot be read without it, so the solver cannot pay the buyer";
@@ -250,6 +256,10 @@ fn nip44_blob(value: &str) -> Option<String> {
     if bytes.len() < MIN_NIP44 || bytes.len() > MAX_NIP44 || bytes[0] != 2 {
         return None;
     }
+    let ciphertext = bytes.len() - NIP44_HEADER - NIP44_MAC;
+    if ciphertext < MIN_CIPHERTEXT || ciphertext % 32 != NIP44_LENGTH_PREFIX {
+        return None;
+    }
     Some(blob.to_string())
 }
 
@@ -272,6 +282,20 @@ mod tests {
         assert!(payload.solver_evidence.is_empty());
         assert!(matches!(
             submitted_evidence(&["ab".repeat(32)]),
+            SubmittedEvidence::Invalid
+        ));
+        let mut short = vec![2_u8];
+        short.extend(std::iter::repeat_n(7, MIN_NIP44 - 2));
+        let unaligned = base64::engine::general_purpose::STANDARD.encode(short);
+        assert!(matches!(
+            submitted_evidence(&[unaligned]),
+            SubmittedEvidence::Invalid
+        ));
+        let mut aligned = vec![2_u8];
+        aligned.extend(std::iter::repeat_n(7, NIP44_HEADER + 32 + NIP44_MAC - 1));
+        let aligned = base64::engine::general_purpose::STANDARD.encode(aligned);
+        assert!(matches!(
+            submitted_evidence(&[aligned]),
             SubmittedEvidence::Invalid
         ));
         assert!(matches!(

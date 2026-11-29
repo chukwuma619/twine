@@ -84,7 +84,7 @@ pub const FIBER_POLL_SECS: u64 = 2;
 /// SQLite path when `TWINE_DB` is unset.
 pub const DEFAULT_DB_PATH: &str = "./twine.db";
 
-/// NIP-44 encrypted action or reply. The `p` tag is the recipient. Not a NIP.
+/// Rumor kind inside a NIP-59 gift wrap. The relay event is kind 1059.
 pub const KIND_ACTION: u16 = 4242;
 
 /// Public addressable order. The `d` tag is the order id. Not a NIP.
@@ -125,6 +125,9 @@ pub const TRADE_RECORD: &str = "trade-record";
 pub const OUTCOME_FIAT_OWED: &str = "fiat-owed";
 pub const OUTCOME_BUYER_UNPAID: &str = "buyer-unpaid";
 pub const OUTCOME_UNRESOLVED: &str = "unresolved";
+pub const OUTCOME_SETTLED: &str = "settled";
+
+pub const MAX_PAYMENT_DETAILS_CHARS: usize = 500;
 pub const FIAT_SENT_OK: &str = "fiat-sent-ok";
 pub const RELEASE_DUE: &str = "release-due";
 pub const NEW_INVOICE: &str = "new-invoice";

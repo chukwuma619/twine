@@ -1,4 +1,4 @@
-use super::{HttpFiber, PaymentInfo};
+use super::{HttpFiber, InvoiceRpc, ParsedInvoice, PaymentInfo};
 use crate::{MAX_FEE_RATE, TRAMPOLINE_MAX_FEE_RATE, hex_u64, hex_u128};
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
@@ -44,16 +44,23 @@ impl PaymentRpc for HttpFiber {
 
 /// Params for Fiber `send_payment` `dry_run`. A missing path comes back as an
 /// RPC error whose message contains `Failed to build route`, not as a stored payment.
-pub fn probe_payment_params(invoice: &str, tlc_expiry_limit_ms: u64) -> Result<serde_json::Value> {
-    send_payment_params(invoice, tlc_expiry_limit_ms, true)
+#[cfg(test)]
+pub fn probe_payment_params(
+    invoice: &str,
+    tlc_expiry_limit_ms: u64,
+    trampoline_amount: Option<u128>,
+) -> Result<serde_json::Value> {
+    send_payment_params(invoice, tlc_expiry_limit_ms, true, trampoline_amount)
 }
 
-/// Pay the invoice string; Fiber reads the secret and trampoline hop from it.
-/// A local decode only raises the fee cap when the invoice carries attr 10.
+/// Pay the invoice string. Fiber reads the secret and trampoline hop from it.
+/// `trampoline_amount` is the amount Fiber parsed. The local HRP amount is not
+/// signed by this decoder, so it is never a fee cap.
 pub fn send_payment_params(
     invoice: &str,
     tlc_expiry_limit_ms: u64,
     dry_run: bool,
+    trampoline_amount: Option<u128>,
 ) -> Result<serde_json::Value> {
     let invoice = super::hint::bare_invoice(invoice);
     let mut params = json!({
@@ -61,10 +68,7 @@ pub fn send_payment_params(
         "max_fee_rate": hex_u64(MAX_FEE_RATE),
         "tlc_expiry_limit": hex_u64(tlc_expiry_limit_ms),
     });
-    if let Ok(hinted) = super::hint::decode_hinted_invoice(invoice) {
-        let Some(amount) = hinted.amount else {
-            bail!("trampoline invoice is missing an amount");
-        };
+    if let Some(amount) = trampoline_amount {
         params["max_fee_amount"] = json!(hex_u128(trampoline_fee_cap(amount)?));
         params["max_fee_rate"] = json!(hex_u64(TRAMPOLINE_MAX_FEE_RATE));
     }
@@ -74,10 +78,22 @@ pub fn send_payment_params(
     Ok(params)
 }
 
+/// Fee base for a trampoline payout. `None` keeps the direct-channel fee rate.
+/// A trampoline Fiber did not price is an error, not a cue to read the HRP.
+pub(crate) fn trampoline_fee_amount(parsed: &ParsedInvoice) -> Result<Option<u128>> {
+    if parsed.trampoline_hint.is_none() {
+        return Ok(None);
+    }
+    match parsed.amount {
+        Some(amount) => Ok(Some(amount)),
+        None => bail!("trampoline invoice is missing an amount"),
+    }
+}
+
 fn trampoline_fee_cap(amount: u128) -> Result<u128> {
     amount
         .checked_mul(u128::from(TRAMPOLINE_MAX_FEE_RATE))
-        .map(|fee| fee / 1_000)
+        .map(|fee| fee.div_ceil(1_000))
         .ok_or_else(|| anyhow!("trampoline fee cap overflows"))
 }
 
@@ -88,8 +104,19 @@ impl HttpFiber {
         tlc_expiry_limit_ms: u64,
         dry_run: bool,
     ) -> Result<PaymentInfo> {
-        let params = send_payment_params(invoice, tlc_expiry_limit_ms, dry_run)?;
+        let trampoline_amount = self.fiber_trampoline_amount(invoice).await?;
+        let params = send_payment_params(invoice, tlc_expiry_limit_ms, dry_run, trampoline_amount)?;
         payment_from_send(self.call("send_payment", Some(params)).await?)
+    }
+
+    /// Local decode only decides whether to ask Fiber. The cap uses Fiber's amount.
+    async fn fiber_trampoline_amount(&self, invoice: &str) -> Result<Option<u128>> {
+        let bare = super::hint::bare_invoice(invoice);
+        if super::hint::decode_hinted_invoice(bare).is_err() {
+            return Ok(None);
+        }
+        let parsed = InvoiceRpc::parse_invoice(self, bare).await?;
+        trampoline_fee_amount(&parsed)
     }
 }
 
@@ -200,7 +227,7 @@ mod tests {
 
     #[test]
     fn probe_asks_fiber_not_to_send() {
-        let params = probe_payment_params("invoice", 60_000).unwrap();
+        let params = probe_payment_params("invoice", 60_000, None).unwrap();
         assert_eq!(params["dry_run"], true);
         assert_eq!(params["invoice"], "invoice");
         assert!(params.get("keysend").is_none());
@@ -222,7 +249,21 @@ mod tests {
             0,
             &trampoline,
         );
-        let err = send_payment_params(&invoice, 60_000, false).unwrap_err();
+        let uncapped = send_payment_params(&invoice, 60_000, false, None).unwrap();
+        assert!(uncapped.get("max_fee_amount").is_none());
+        assert_eq!(uncapped["max_fee_rate"], hex_u64(MAX_FEE_RATE));
+        let err = trampoline_fee_amount(&ParsedInvoice {
+            payment_hash: "0x11".into(),
+            currency: "Fibt".into(),
+            amount: None,
+            hash_algorithm: super::super::HashAlgorithm::CkbHash,
+            final_tlc_expiry_delta_ms: 86_400_000,
+            expires_at_ms: None,
+            has_udt: false,
+            payee: Some("02".into()),
+            trampoline_hint: Some("03".into()),
+        })
+        .unwrap_err();
         assert!(err.to_string().contains("missing an amount"));
     }
 
@@ -242,11 +283,15 @@ mod tests {
             0,
             &trampoline,
         );
-        let params = send_payment_params(&invoice, 60_000, true).unwrap();
+        let params = send_payment_params(&invoice, 60_000, true, Some(1_000)).unwrap();
         assert_eq!(params["dry_run"], true);
         assert_eq!(params["invoice"], invoice);
         assert!(params.get("trampoline_hops").is_none());
-        assert_eq!(params["max_fee_amount"], "0xbebc200");
+        assert_eq!(
+            params["max_fee_amount"],
+            hex_u128(trampoline_fee_cap(1_000).unwrap())
+        );
+        assert_ne!(params["max_fee_amount"], "0xbebc200");
         assert_eq!(params["max_fee_rate"], "0x14");
         assert!(params.get("payment_hash").is_none());
         assert!(params.get("target_pubkey").is_none());

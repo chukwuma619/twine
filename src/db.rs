@@ -150,6 +150,10 @@ impl Db {
                 )",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE orders ADD COLUMN payment_details TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         let _ = conn.execute("DROP TABLE IF EXISTS payment_methods", []);
         let _ = conn.execute("DROP TABLE IF EXISTS supported_payment_methods", []);
         for column in [
@@ -193,8 +197,8 @@ impl Db {
             "INSERT INTO orders (
                 id, side, maker_nostr, maker_fiber,
                 available_shannons, fiat_currency, price_per_ckb, min, max,
-                status, hold_secs
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                status, hold_secs, payment_details
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 order.id,
                 order.side,
@@ -207,6 +211,7 @@ impl Db {
                 order.max,
                 order.status,
                 i64::try_from(order.hold_secs).context("hold does not fit sqlite integer")?,
+                order.payment_details,
             ],
         )?;
         tx.commit()?;
@@ -218,7 +223,7 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, side, maker_nostr, maker_fiber,
                     available_shannons, fiat_currency, price_per_ckb, min, max,
-                    status, hold_secs
+                    status, hold_secs, payment_details
              FROM orders WHERE id = ?1",
         )?;
         let order = stmt
@@ -236,6 +241,7 @@ impl Db {
                     status: row.get(9)?,
                     hold_secs: read_u64(row.get(10)?, 10)?,
                     reserved_shannons: 0,
+                    payment_details: row.get(11)?,
                 })
             })
             .optional()?;
@@ -267,6 +273,20 @@ impl Db {
         let shannons = i64_from_shannons(trade.shannons)?;
         let conn = self.conn.lock().expect("db");
         let tx = conn.unchecked_transaction()?;
+        let open: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM trades
+             WHERE order_id = ?1 AND state NOT IN (?2, ?3, ?4)",
+            params![
+                trade.order_id,
+                Phase::Settled.as_str(),
+                Phase::Canceled.as_str(),
+                Phase::Expired.as_str(),
+            ],
+            |row| row.get(0),
+        )?;
+        if open != 0 {
+            bail!("this post already has an open trade");
+        }
         let updated = tx.execute(
             "UPDATE orders SET available_shannons = available_shannons - ?1
              WHERE id = ?2 AND status = ?3 AND available_shannons >= ?1",
@@ -549,7 +569,7 @@ impl Db {
         Ok(())
     }
 
-    /// Sets `chat_key_shared` only when the buyer's sealed chat is in `evidence`.
+    /// Sets `chat_key_shared` only when the buyer's sealed chat key is in `evidence`.
     pub fn save_solver_evidence(&self, id: &str, evidence: &str, buyer_shared: bool) -> Result<()> {
         let conn = self.conn.lock().expect("db");
         let updated = conn.execute(
@@ -1075,6 +1095,7 @@ mod tests {
             status: OrderStatus::Open.as_str().into(),
             hold_secs: 36 * 3_600,
             reserved_shannons: 0,
+            payment_details: "0123456789".into(),
         }
     }
 
@@ -1196,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_invoice_reserves_its_slice_and_leaves_the_rest_open() {
+    fn one_open_trade_blocks_the_next_take_until_it_ends() {
         let db = Db::open_in_memory().unwrap();
         db.insert_order(&sample_order(200_000_000)).unwrap();
         let mut trade = sample_trade(100_000_000);
@@ -1209,13 +1230,21 @@ mod tests {
         assert!(db.open_trade_for_order("order").unwrap().is_some());
         assert!(db.cancel_order("order").is_err());
         trade.id = "trade-2".into();
-        db.commit_take(&trade).unwrap();
-        let order = db.get_order("order").unwrap().unwrap();
-        assert_eq!(order.available_shannons, 0);
-        assert_eq!(order.reserved_shannons, 200_000_000);
-        trade.id = "trade-3".into();
         let rejected = db.commit_take(&trade).unwrap_err();
-        assert!(rejected.to_string().contains("cannot fund"));
+        assert!(rejected.to_string().contains("open trade"));
+        assert_eq!(
+            db.get_order("order").unwrap().unwrap().available_shannons,
+            100_000_000
+        );
+        assert!(
+            db.finish_trade("order", "trade", Phase::Settled.as_str(), None)
+                .unwrap()
+        );
+        db.commit_take(&trade).unwrap();
+        assert_eq!(
+            db.get_order("order").unwrap().unwrap().available_shannons,
+            0
+        );
     }
 
     #[test]

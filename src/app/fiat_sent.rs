@@ -2,8 +2,8 @@ use crate::engine::{Engine, cant_do, party_replies, release_refusal};
 use crate::fiber::FiberRpc;
 use crate::types::Outbound;
 use crate::{
-    Envelope, FIAT_SENT_OK, FiatSentOkPayload, FiatSentPayload, Phase, SOLVER_WINDOW_SECS,
-    apply_fiat_sent, unix_now,
+    Decision, Envelope, FIAT_SENT_OK, FiatSentOkPayload, FiatSentPayload, Phase,
+    SOLVER_WINDOW_SECS, apply_fiat_sent, unix_now,
 };
 use anyhow::Result;
 
@@ -28,6 +28,10 @@ pub(crate) async fn on_fiat_sent<F: FiberRpc + 'static>(
     let Some(trade) = engine.db.get_trade(&trade_id)? else {
         return Ok(vec![cant_do(sender, Some(trade_id), "trade not found")]);
     };
+    let actor = engine.trade_actor(&trade, sender);
+    if let Decision::Reject(reason) = apply_fiat_sent(trade.phase()?, actor, trade.fiat_opened) {
+        return Ok(vec![cant_do(sender, Some(trade_id), reason)]);
+    }
     let replacement = payload.invoice.trim();
     let stored = trade
         .payout_invoice

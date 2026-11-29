@@ -90,7 +90,7 @@ impl Phase {
     }
 
     /// A slice is reserved. Includes `waiting-invoice`, where no hold exists yet.
-    /// Another take can use the CKB still available. The post cannot be canceled.
+    /// A second take is refused until this one is settled, canceled, or expired.
     pub fn open_phases() -> &'static [Phase] {
         &[
             Self::WaitingInvoice,
@@ -268,6 +268,7 @@ pub struct NewOrderPayload {
     pub price_per_ckb: String,
     pub min: String,
     pub max: String,
+    pub payment_details: String,
 }
 
 /// Someone joining a sell post. The taker buys CKB.
@@ -307,7 +308,7 @@ pub struct FiatSentPayload {
 pub struct DisputePayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invoice: Option<String>,
-    /// NIP-44 v2 ciphertexts from this party to the solver.
+    /// NIP-44 v2 ciphertext of this trade's chat key, addressed to the solver.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub solver_evidence: Vec<String>,
 }
@@ -334,6 +335,8 @@ pub struct CancelPayload {
 pub struct PayInvoicePayload {
     pub invoice: String,
     pub amount_shannons: String,
+    pub lock_shannons: String,
+    pub routing_budget_shannons: String,
     pub order_id: String,
     pub seller_nostr: String,
     pub buyer_nostr: String,
@@ -380,7 +383,7 @@ pub struct TradeRecord {
     pub buyer_nostr: String,
     pub fiat_amount: String,
     pub fiat_currency: String,
-    /// `fiat-owed`, `buyer-unpaid`, or `unresolved`. The CKB refund is a separate protocol action.
+    /// `settled`, `fiat-owed`, `buyer-unpaid`, or `unresolved`.
     pub outcome: String,
 }
 
@@ -400,6 +403,10 @@ impl TradeRecord {
 
     pub fn unresolved(trade: &Trade, fiat_currency: &str) -> Self {
         Self::outcome(trade, fiat_currency, crate::OUTCOME_UNRESOLVED)
+    }
+
+    pub fn settled(trade: &Trade, fiat_currency: &str) -> Self {
+        Self::outcome(trade, fiat_currency, crate::OUTCOME_SETTLED)
     }
 
     fn outcome(trade: &Trade, fiat_currency: &str, outcome: &str) -> Self {
@@ -437,10 +444,12 @@ pub struct WaitingFiatPayload {
     pub pay_by: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_by: Option<i64>,
+    /// Account the buyer pays. Copied from the post. The same text for the whole trade.
+    pub payment_details: String,
 }
 
 impl WaitingFiatPayload {
-    pub fn from_trade(trade: &Trade, fiat_currency: &str) -> Self {
+    pub fn from_trade(trade: &Trade, fiat_currency: &str, payment_details: &str) -> Self {
         Self {
             fiat_amount: trade.fiat_amount.clone(),
             fiat_currency: fiat_currency.to_string(),
@@ -449,6 +458,7 @@ impl WaitingFiatPayload {
             buyer_nostr: trade.buyer_nostr.clone(),
             pay_by: trade.pay_by(),
             release_by: trade.release_by(),
+            payment_details: payment_details.to_string(),
         }
     }
 }
@@ -484,10 +494,17 @@ pub struct TradeSnapshot {
     pub release_by: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub payment_details: String,
 }
 
 impl TradeSnapshot {
-    pub fn from_trade(trade: &Trade, fiat_currency: &str, hold_secs: u64) -> Self {
+    pub fn from_trade(
+        trade: &Trade,
+        fiat_currency: &str,
+        hold_secs: u64,
+        payment_details: &str,
+    ) -> Self {
         Self {
             trade_id: trade.id.clone(),
             order_id: trade.order_id.clone(),
@@ -505,6 +522,7 @@ impl TradeSnapshot {
             pay_by: trade.pay_by(),
             release_by: trade.release_by(),
             outcome: trade.outcome.clone(),
+            payment_details: payment_details.to_string(),
         }
     }
 }
@@ -527,6 +545,7 @@ pub struct Order {
     pub status: String,
     pub hold_secs: u64,
     pub reserved_shannons: u128,
+    pub payment_details: String,
 }
 
 impl Order {
@@ -574,18 +593,18 @@ pub struct Trade {
     pub claim_margin_ms: Option<u64>,
     /// Buyer payout invoice `final_htlc_minimum_expiry_delta`.
     pub final_tlc_expiry_delta_ms: Option<u64>,
-    /// Seller released, or the solver decided the fiat arrived.
-    /// A `fiat-sent` click does not set this.
+    /// Seller released, the solver recorded that fiat arrived, or the solver
+    /// window ended after fiat was marked sent. A `fiat-sent` click does not set this.
     pub fiat_acknowledged: bool,
     /// Fiat instructions were offered (`waiting-fiat` or later). Gates dispute `fiat-sent`.
     pub fiat_opened: bool,
     /// Unix seconds when the buyer marked fiat sent. Starts the release grace.
     pub fiat_sent_at: Option<i64>,
-    /// A party sealed this trade's chat to the solver. The ciphertext lives in `solver_evidence`.
+    /// The buyer sealed this trade's chat key to the solver. The ciphertext lives in `solver_evidence`.
     pub chat_key_shared: bool,
     /// The release-grace notice has already been sent.
     pub release_prompted: bool,
-    /// `fiat-owed`, `buyer-unpaid`, or `unresolved`, once that record is published.
+    /// `settled`, `fiat-owed`, `buyer-unpaid`, or `unresolved`, once that record is published.
     pub outcome: Option<String>,
 }
 
@@ -674,6 +693,7 @@ mod tests {
                 price_per_ckb: "1500".into(),
                 min: "1000".into(),
                 max: "5000".into(),
+                payment_details: "0123456789".into(),
             })
             .unwrap();
         let json = serde_json::to_string(&env).unwrap();
@@ -690,6 +710,7 @@ mod tests {
         assert_eq!(sell.public().maker_nostr_pubkey, "seller");
         let published = serde_json::to_string(&sell.public()).unwrap();
         assert!(!published.contains("maker_fiber_pubkey"));
+        assert!(!published.contains("0123456789"));
         assert_eq!(sell.public().hold_hours, 16);
         assert_eq!(sell.public().status, "open");
         let mut closed = sample_order("sell", "seller", "fiber-seller");
@@ -718,6 +739,7 @@ mod tests {
             status: "open".into(),
             hold_secs: 16 * 3_600,
             reserved_shannons: 0,
+            payment_details: "0123456789".into(),
         }
     }
 }
