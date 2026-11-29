@@ -2301,13 +2301,23 @@ mod tests {
             Phase::Expired.as_str()
         );
         assert_eq!(
-            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            engine
+                .db
+                .get_order("order")
+                .unwrap()
+                .unwrap()
+                .available_shannons,
             1_100_000_000
         );
         let again = engine.on_hold_status("trade").await.unwrap();
         assert!(again.is_empty());
         assert_eq!(
-            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            engine
+                .db
+                .get_order("order")
+                .unwrap()
+                .unwrap()
+                .available_shannons,
             1_100_000_000
         );
     }
@@ -2320,7 +2330,12 @@ mod tests {
         let canceled = engine.on_hold_status("trade").await.unwrap();
         assert!(replies_contain(&canceled, CANCELED));
         assert_eq!(
-            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            engine
+                .db
+                .get_order("order")
+                .unwrap()
+                .unwrap()
+                .available_shannons,
             1_100_000_000
         );
         let again = engine.complete_cancel(&order, &trade).await.unwrap();
@@ -2330,7 +2345,12 @@ mod tests {
             Phase::Canceled.as_str()
         );
         assert_eq!(
-            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            engine
+                .db
+                .get_order("order")
+                .unwrap()
+                .unwrap()
+                .available_shannons,
             1_100_000_000
         );
     }
@@ -2365,7 +2385,12 @@ mod tests {
         );
         assert!(engine.db.get_preimage("hash").unwrap().is_none());
         assert_eq!(
-            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            engine
+                .db
+                .get_order("order")
+                .unwrap()
+                .unwrap()
+                .available_shannons,
             1_000_000_000
         );
 
@@ -2373,7 +2398,12 @@ mod tests {
         let expired = engine.on_hold_status("trade").await.unwrap();
         assert!(replies_contain(&expired, EXPIRED));
         assert_eq!(
-            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            engine
+                .db
+                .get_order("order")
+                .unwrap()
+                .unwrap()
+                .available_shannons,
             1_100_000_000
         );
     }
@@ -2402,7 +2432,12 @@ mod tests {
             Phase::Refunding.as_str()
         );
         assert_eq!(
-            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            engine
+                .db
+                .get_order("order")
+                .unwrap()
+                .unwrap()
+                .available_shannons,
             1_000_000_000
         );
     }
@@ -4156,13 +4191,23 @@ mod tests {
         let trade = engine.db.get_trade("trade").unwrap().unwrap();
         assert_eq!(trade.state, Phase::Expired.as_str());
         assert_eq!(
-            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            engine
+                .db
+                .get_order("order")
+                .unwrap()
+                .unwrap()
+                .available_shannons,
             1_100_000_000
         );
         let again = engine.on_hold_status("trade").await.unwrap();
         assert!(again.is_empty());
         assert_eq!(
-            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            engine
+                .db
+                .get_order("order")
+                .unwrap()
+                .unwrap()
+                .available_shannons,
             1_100_000_000
         );
     }

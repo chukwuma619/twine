@@ -1,4 +1,6 @@
 mod hint;
+#[cfg(test)]
+mod http_fixture;
 mod invoice;
 mod node;
 mod payment;

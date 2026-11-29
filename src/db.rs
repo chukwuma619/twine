@@ -391,11 +391,9 @@ impl Db {
             return Ok(true);
         }
         let found: Option<String> = conn
-            .query_row(
-                "SELECT id FROM trades WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
+            .query_row("SELECT id FROM trades WHERE id = ?1", params![id], |row| {
+                row.get(0)
+            })
             .optional()?;
         if found.is_none() {
             bail!("trade {id} not found");
@@ -666,11 +664,9 @@ impl Db {
             return Ok(true);
         }
         let found: Option<String> = conn
-            .query_row(
-                "SELECT id FROM trades WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
+            .query_row("SELECT id FROM trades WHERE id = ?1", params![id], |row| {
+                row.get(0)
+            })
             .optional()?;
         if found.is_none() {
             bail!("trade {id} not found");
@@ -1244,13 +1240,8 @@ mod tests {
         db.insert_order(&sample_order(200_000_000)).unwrap();
         db.commit_take(&sample_trade(100_000_000)).unwrap();
         assert!(
-            db.finish_trade(
-                "order",
-                "trade",
-                Phase::Expired.as_str(),
-                Some(100_000_000),
-            )
-            .unwrap()
+            db.finish_trade("order", "trade", Phase::Expired.as_str(), Some(100_000_000),)
+                .unwrap()
         );
         assert_eq!(
             db.get_order("order").unwrap().unwrap().available_shannons,

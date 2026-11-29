@@ -199,7 +199,7 @@ cargo test
 cargo run --release
 ```
 
-`cargo run` reads the variables above from the environment. Default `cargo test` uses an in-process FakeFiber. Live Fiber coverage is a separate multi-node e2e harness (`make e2e`): local CKB + three `fnn` processes (hub / seller / buyer). See [tests/e2e/README.md](tests/e2e/README.md).
+`cargo run` reads the variables above from the environment. Default `cargo test` uses an in-process FakeFiber, plus recorded `fnn` 0.10.1 JSON-RPC replies exercised through `HttpFiber`. Live Fiber coverage is a separate multi-node e2e harness (`make e2e`): local CKB + three `fnn` processes (hub / seller / buyer). See [tests/e2e/README.md](tests/e2e/README.md).
 
 ```bash
 make e2e        # start nodes, then cargo test -- --ignored
