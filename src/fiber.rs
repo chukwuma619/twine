@@ -71,6 +71,7 @@ pub struct ParsedInvoice {
     pub hash_algorithm: HashAlgorithm,
     pub final_tlc_expiry_delta_ms: u64,
     pub expires_at_ms: Option<i64>,
+    pub has_udt: bool,
 }
 
 pub trait FiberRpc: InvoiceRpc + WatchtowerRpc + PaymentRpc + NodeRpc {
@@ -238,6 +239,17 @@ fn hex_u64_value(value: &Value) -> Result<u64> {
     u64::from_str_radix(digits, 16).context("hex integer")
 }
 
+pub(crate) fn invoice_has_udt(invoice: &Value) -> bool {
+    let Some(attrs) = invoice.pointer("/data/attrs").and_then(Value::as_array) else {
+        return false;
+    };
+    attrs.iter().any(|attr| match attr.get("udt_script") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(script)) => !script.trim().is_empty(),
+        Some(_) => true,
+    })
+}
+
 pub(crate) fn hash_algorithm_from_invoice(invoice: &Value) -> Result<HashAlgorithm> {
     let Some(attrs) = invoice.pointer("/data/attrs").and_then(Value::as_array) else {
         return Ok(HashAlgorithm::CkbHash);
@@ -349,6 +361,13 @@ mod tests {
             }
         });
         assert!(hash_algorithm_from_invoice(&unknown).is_err());
+        let udt = json!({
+            "data": {
+                "attrs": [{ "udt_script": "0x01" }, { "description": "buyer" }]
+            }
+        });
+        assert!(invoice_has_udt(&udt));
+        assert!(!invoice_has_udt(&omitted));
         let conflict = json!({
             "data": {
                 "attrs": [

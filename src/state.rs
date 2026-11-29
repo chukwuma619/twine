@@ -29,7 +29,8 @@ pub fn apply_clock(phase: Phase, now: i64, deadline: Option<i64>) -> Decision {
         return Decision::NoOp;
     };
     match phase {
-        Phase::AwaitingRoute
+        Phase::WaitingHold
+        | Phase::AwaitingRoute
         | Phase::WaitingFiat
         | Phase::FiatSent
         | Phase::AwaitingInvoice

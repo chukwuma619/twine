@@ -1,17 +1,11 @@
 //! Invoices with a trampoline route hint.
 //!
 //! Wallets behind an LSP (Cellula, for one) put a `TrampolineRouteHint` attribute
-//! (union id 10, from nervosnetwork/fiber#1623) in their invoices: the public node that
-//! reaches the private payee. Fiber through 0.10.1 does not know that attribute, so
-//! `parse_invoice` and `send_payment` with the invoice both refuse it. Those builds can
-//! still pay it by fields with `trampoline_hops`, so this module reads such an invoice
-//! locally and the payment calls pay it that way.
-//!
-//! Only used after Fiber refuses an invoice with an unknown attribute. The signature is
-//! not checked here: the payee is the buyer's own wallet and a wrong one only misdirects
-//! the buyer's payout.
-//!
-//! Drop this module once Fiber past 0.10.1 parses attr 10 (fiber#1623).
+//! (union id 10) in their invoices: the public node that reaches the private payee.
+//! The payout sends that invoice string. Fiber checks the signature, copies the
+//! payment secret, and reads the trampoline hop. This decoder does not build the
+//! payment. It only recognizes the hint so the fee cap and the hold length can
+//! be raised. The signature is not checked here.
 
 use anyhow::{Result, anyhow, bail};
 use arcode::bitbit::{BitReader, MSB};
@@ -25,13 +19,13 @@ const MAX_DATA_LENGTH: usize = 4096;
 
 const ATTR_EXPIRY_TIME: u32 = 0;
 const ATTR_FINAL_HTLC_MINIMUM_EXPIRY_DELTA: u32 = 3;
+const ATTR_UDT_SCRIPT: u32 = 6;
 const ATTR_PAYEE_PUBLIC_KEY: u32 = 7;
 const ATTR_HASH_ALGORITHM: u32 = 8;
 const ATTR_TRAMPOLINE_ROUTE_HINT: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HintedInvoice {
-    /// `Fibb`, `Fibt` or `Fibd`, as Fiber's `parse_invoice` names it.
     pub currency: String,
     pub amount: Option<u128>,
     pub timestamp_ms: u128,
@@ -42,6 +36,7 @@ pub struct HintedInvoice {
     /// 0 ckb hash, 1 sha256.
     pub hash_algorithm: u8,
     pub trampoline_hint: String,
+    pub has_udt: bool,
 }
 
 /// A Cellula wallet shares its invoice as a pay link, `https://<wallet>/pay#<invoice>`,
@@ -86,6 +81,7 @@ pub fn decode_hinted_invoice(invoice: &str) -> Result<HintedInvoice> {
         payee: String::new(),
         hash_algorithm: 0,
         trampoline_hint: String::new(),
+        has_udt: false,
     };
     for (id, item) in attrs {
         match id {
@@ -94,6 +90,7 @@ pub fn decode_hinted_invoice(invoice: &str) -> Result<HintedInvoice> {
                 out.final_tlc_expiry_delta_ms = Some(u64_le(item)?)
             }
             ATTR_PAYEE_PUBLIC_KEY => out.payee = pubkey(table_bytes(item)?)?,
+            ATTR_UDT_SCRIPT => out.has_udt = true,
             ATTR_HASH_ALGORITHM => {
                 out.hash_algorithm = *item
                     .first()

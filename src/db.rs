@@ -335,28 +335,72 @@ impl Db {
         Ok(())
     }
 
-    /// Close a trade. When `restore` is set, add that slice back to the order.
+    /// Close a trade. Credits `restore` only while the slice is still held.
     pub fn finish_trade(
         &self,
         order_id: &str,
         trade_id: &str,
         state: &str,
         restore: Option<u128>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let phases = Phase::open_phases();
+        let marks = vec!["?"; phases.len()].join(",");
+        let sql = format!("UPDATE trades SET state = ? WHERE id = ? AND state IN ({marks})");
+        let names: Vec<&str> = phases.iter().map(|phase| phase.as_str()).collect();
+        let mut values: Vec<&dyn rusqlite::ToSql> = vec![&state, &trade_id];
+        for name in &names {
+            values.push(name);
+        }
         let conn = self.conn.lock().expect("db");
         let tx = conn.unchecked_transaction()?;
-        let updated = tx.execute(
-            "UPDATE trades SET state = ?1 WHERE id = ?2",
-            params![state, trade_id],
-        )?;
-        if updated != 1 {
+        let updated = tx.execute(&sql, rusqlite::params_from_iter(values.iter().copied()))?;
+        if updated == 1 {
+            if let Some(shannons) = restore {
+                add_available(&tx, order_id, shannons)?;
+            }
+            tx.commit()?;
+            return Ok(true);
+        }
+        let found: Option<String> = tx
+            .query_row(
+                "SELECT id FROM trades WHERE id = ?1",
+                params![trade_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if found.is_none() {
             bail!("trade {trade_id} not found");
         }
-        if let Some(shannons) = restore {
-            add_available(&tx, order_id, shannons)?;
+        Ok(false)
+    }
+
+    /// Move into `refunding` only from a phase that still holds the slice.
+    pub fn enter_refunding(&self, id: &str) -> Result<bool> {
+        let phases = Phase::open_phases();
+        let marks = vec!["?"; phases.len()].join(",");
+        let refunding = Phase::Refunding.as_str();
+        let sql = format!("UPDATE trades SET state = ? WHERE id = ? AND state IN ({marks})");
+        let names: Vec<&str> = phases.iter().map(|phase| phase.as_str()).collect();
+        let mut values: Vec<&dyn rusqlite::ToSql> = vec![&refunding, &id];
+        for name in &names {
+            values.push(name);
         }
-        tx.commit()?;
-        Ok(())
+        let conn = self.conn.lock().expect("db");
+        let updated = conn.execute(&sql, rusqlite::params_from_iter(values.iter().copied()))?;
+        if updated == 1 {
+            return Ok(true);
+        }
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT id FROM trades WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if found.is_none() {
+            bail!("trade {id} not found");
+        }
+        Ok(false)
     }
 
     /// Mark an order canceled only while it has no open trade, and clear the book.
@@ -599,16 +643,39 @@ impl Db {
     }
 
     /// Seller release, or a solver decision that the fiat arrived and the invoice can be paid.
-    pub fn begin_release(&self, id: &str) -> Result<()> {
+    pub fn begin_release(&self, id: &str, now: i64) -> Result<bool> {
+        let window = crate::RELEASE_GRACE_SECS.saturating_add(crate::SOLVER_WINDOW_SECS);
         let conn = self.conn.lock().expect("db");
         let updated = conn.execute(
-            "UPDATE trades SET state = ?1, fiat_acknowledged = 1 WHERE id = ?2",
-            params![Phase::Releasing.as_str(), id],
+            "UPDATE trades SET state = ?1, fiat_acknowledged = 1
+             WHERE id = ?2
+               AND state IN (?3, ?4, ?5)
+               AND outcome IS NULL
+               AND (fiat_sent_at IS NULL OR fiat_sent_at + ?6 > ?7)",
+            params![
+                Phase::Releasing.as_str(),
+                id,
+                Phase::FiatSent.as_str(),
+                Phase::AwaitingInvoice.as_str(),
+                Phase::Disputed.as_str(),
+                window,
+                now,
+            ],
         )?;
-        if updated != 1 {
+        if updated == 1 {
+            return Ok(true);
+        }
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT id FROM trades WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if found.is_none() {
             bail!("trade {id} not found");
         }
-        Ok(())
+        Ok(false)
     }
 
     pub fn set_trade_state(&self, id: &str, state: &str) -> Result<()> {
@@ -1161,12 +1228,94 @@ mod tests {
         db.insert_order(&sample_order(200_000_000)).unwrap();
         db.commit_take(&sample_trade(100_000_000)).unwrap();
         assert!(db.cancel_order("order").is_err());
-        db.finish_trade("order", "trade", Phase::Settled.as_str(), None)
-            .unwrap();
+        assert!(
+            db.finish_trade("order", "trade", Phase::Settled.as_str(), None)
+                .unwrap()
+        );
         db.cancel_order("order").unwrap();
         let order = db.get_order("order").unwrap().unwrap();
         assert_eq!(order.status, OrderStatus::Canceled.as_str());
         assert_eq!(order.available_shannons, 0);
+    }
+
+    #[test]
+    fn a_second_finish_does_not_credit_the_slice_again() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_order(&sample_order(200_000_000)).unwrap();
+        db.commit_take(&sample_trade(100_000_000)).unwrap();
+        assert!(
+            db.finish_trade(
+                "order",
+                "trade",
+                Phase::Expired.as_str(),
+                Some(100_000_000),
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            db.get_order("order").unwrap().unwrap().available_shannons,
+            200_000_000
+        );
+        assert!(
+            !db.finish_trade(
+                "order",
+                "trade",
+                Phase::Canceled.as_str(),
+                Some(100_000_000),
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            db.get_order("order").unwrap().unwrap().available_shannons,
+            200_000_000
+        );
+        assert_eq!(
+            db.get_trade("trade").unwrap().unwrap().state,
+            Phase::Expired.as_str()
+        );
+    }
+
+    #[test]
+    fn begin_release_does_not_override_unresolved_or_refunding() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_order(&sample_order(200_000_000)).unwrap();
+        let mut trade = sample_trade(100_000_000);
+        trade.state = Phase::FiatSent.as_str().into();
+        trade.fiat_sent_at = Some(1_700_000_000);
+        db.insert_trade(&trade).unwrap();
+        assert!(db.set_outcome_once("trade", "unresolved").unwrap());
+        let now = 1_700_000_000 + 60;
+        assert!(!db.begin_release("trade", now).unwrap());
+        let stored = db.get_trade("trade").unwrap().unwrap();
+        assert_eq!(stored.state, Phase::FiatSent.as_str());
+        assert!(!stored.fiat_acknowledged);
+        assert_eq!(stored.outcome.as_deref(), Some("unresolved"));
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE trades SET state = 'refunding', outcome = NULL, fiat_acknowledged = 0 WHERE id = 'trade'",
+                [],
+            )
+            .unwrap();
+        assert!(!db.begin_release("trade", now).unwrap());
+        let stored = db.get_trade("trade").unwrap().unwrap();
+        assert_eq!(stored.state, Phase::Refunding.as_str());
+        assert!(!stored.fiat_acknowledged);
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE trades SET state = 'fiat-sent', fiat_sent_at = ?1 WHERE id = 'trade'",
+                params![now],
+            )
+            .unwrap();
+        assert!(db.begin_release("trade", now).unwrap());
+        let stored = db.get_trade("trade").unwrap().unwrap();
+        assert_eq!(stored.state, Phase::Releasing.as_str());
+        assert!(stored.fiat_acknowledged);
     }
 
     #[test]

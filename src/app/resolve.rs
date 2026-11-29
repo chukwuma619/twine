@@ -95,12 +95,16 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
                     parsed.final_tlc_expiry_delta_ms,
                 )?;
             }
-            engine.db.begin_release(&trade.id)?;
-            engine.watch(&trade.id)?;
-            Ok(party_replies(
-                &trade,
-                Envelope::new(RELEASING).with_trade(&trade.id),
-            ))
+            match engine.start_release(&trade.id)? {
+                Ok(()) => {
+                    engine.watch(&trade.id)?;
+                    Ok(party_replies(
+                        &trade,
+                        Envelope::new(RELEASING).with_trade(&trade.id),
+                    ))
+                }
+                Err(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
+            }
         }
         crate::Decision::Ok(_) => Ok(Vec::new()),
         crate::Decision::Reject(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),

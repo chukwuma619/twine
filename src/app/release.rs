@@ -27,11 +27,13 @@ pub(crate) async fn on_release<F: FiberRpc + 'static>(
         .as_deref()
         .is_some_and(|invoice| !invoice.trim().is_empty());
     match apply_release(trade.phase()?, actor, has_invoice) {
-        crate::Decision::Ok(_) => {
-            engine.db.begin_release(&trade.id)?;
-            engine.watch(&trade.id)?;
-            Ok(Vec::new())
-        }
+        crate::Decision::Ok(_) => match engine.start_release(&trade.id)? {
+            Ok(()) => {
+                engine.watch(&trade.id)?;
+                Ok(Vec::new())
+            }
+            Err(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
+        },
         crate::Decision::Reject(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
         crate::Decision::NoOp => Ok(Vec::new()),
     }

@@ -316,20 +316,62 @@ impl<F: FiberRpc + 'static> Engine<F> {
         if phase == Phase::WaitingHold
             && matches!(status, InvoiceStatus::Received | InvoiceStatus::Paid)
         {
-            let Some(hold) = self.fiber.inbound_hold(&payment_hash).await? else {
-                return Ok(Vec::new());
+            if trade.hold_expires_at_ms.is_none() {
+                if let Some(hold) = self.fiber.inbound_hold(&payment_hash).await? {
+                    let outbound = self.after_hold_locked(&mut trade, &order, hold).await?;
+                    if !outbound.is_empty() {
+                        return Ok(outbound);
+                    }
+                } else if status == InvoiceStatus::Received {
+                    // Fiber leaves the invoice Received after the TLC is gone, and
+                    // this daemon never stored an expiry, so the refund clock cannot
+                    // start. Return the slice. Do not open fiat.
+                    return self.expire_trade(&order, &trade).await;
+                } else {
+                    return Ok(Vec::new());
+                }
+            } else if trade
+                .route_by()
+                .is_some_and(|deadline| unix_now() < deadline)
+            {
+                // Later may retry while the payout can still start. Do not slide
+                // the lock time; that would pin the seller past the trade window.
+                let outbound = self.finish_route_probe(&trade, &order).await?;
+                if !outbound.is_empty() {
+                    return Ok(outbound);
+                }
+            }
+            let Some(reloaded) = self.db.get_trade(&trade.id)? else {
+                bail!("trade {} disappeared", trade.id);
             };
-            return self.after_hold_locked(&mut trade, &order, hold).await;
+            trade = reloaded;
         }
         if matches!(status, InvoiceStatus::Received | InvoiceStatus::Paid)
             && trade.hold_expires_at_ms.is_none()
         {
             self.remember_hold_expiry(&mut trade, &payment_hash).await?;
         }
-        if phase == Phase::Refunding && self.preimage_pending(&trade)? {
+        if trade.phase()? == Phase::Refunding && self.preimage_pending(&trade)? {
             return self.settle_hold(&trade, None).await;
         }
         let mut refund = self.refund_if_due(&trade).await?;
+        let Some(trade) = self.db.get_trade(&trade.id)? else {
+            bail!("trade {} disappeared", trade.id);
+        };
+        if let Some(done) = self.finish_returned_hold(&order, &trade, status).await? {
+            if done.is_empty() && !refund.is_empty() {
+                let mut published = self.publish_unresolved_if_due(&trade)?;
+                published.append(&mut refund);
+                return Ok(published);
+            }
+            if done.is_empty() {
+                let unresolved = self.publish_unresolved_if_due(&trade)?;
+                if !unresolved.is_empty() {
+                    return Ok(unresolved);
+                }
+            }
+            return Ok(done);
+        }
         if !refund.is_empty() {
             let mut published = self.publish_unresolved_if_due(&trade)?;
             published.append(&mut refund);
@@ -340,6 +382,41 @@ impl<F: FiberRpc + 'static> Engine<F> {
             return Ok(unresolved);
         }
         self.release_due_notice(&trade)
+    }
+
+    /// After `refunding`, credit the slice once Fiber shows `Received` and the inbound TLC is gone.
+    async fn finish_returned_hold(
+        &self,
+        order: &Order,
+        trade: &Trade,
+        status: InvoiceStatus,
+    ) -> Result<Option<Vec<Outbound>>> {
+        if trade.phase()? != Phase::Refunding {
+            return Ok(None);
+        }
+        if status == InvoiceStatus::Paid {
+            let outbound = self
+                .finish_hold_after_payout(trade)
+                .await?
+                .unwrap_or_default();
+            return Ok(Some(outbound));
+        }
+        if status != InvoiceStatus::Received {
+            return Ok(None);
+        }
+        if let Some(outbound) = self.finish_hold_after_payout(trade).await? {
+            return Ok(Some(outbound));
+        }
+        if self.preimage_pending(trade)? {
+            return Ok(Some(self.settle_hold(trade, None).await?));
+        }
+        let Some(hash) = trade.hold_payment_hash.as_deref() else {
+            return Ok(None);
+        };
+        if self.fiber.inbound_hold(hash).await?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(self.expire_trade(order, trade).await?))
     }
 
     pub(crate) async fn expire_trade(&self, order: &Order, trade: &Trade) -> Result<Vec<Outbound>> {
@@ -353,14 +430,15 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 }
                 // Stop claiming before the slice goes back on the book. Refunding is
                 // watched, so a crash here retries the drop instead of bricking boot.
-                if trade.phase()? != Phase::Refunding {
-                    self.db
-                        .set_trade_state(&trade.id, Phase::Refunding.as_str())?;
+                if trade.phase()? != Phase::Refunding && !self.db.enter_refunding(&trade.id)? {
+                    return Ok(Vec::new());
                 }
                 if self.preimage_pending(trade)? {
                     self.drop_preimage(trade).await?;
                 }
-                self.finish_terminal(order, trade, Phase::Expired)?;
+                if !self.finish_terminal(order, trade, Phase::Expired)? {
+                    return Ok(Vec::new());
+                }
                 let order = self.require_order(&order.id)?;
                 let mut outbound =
                     party_replies(trade, Envelope::new(EXPIRED).with_trade(&trade.id));
@@ -481,6 +559,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
     async fn refund_if_due(&self, trade: &Trade) -> Result<Vec<Outbound>> {
         let phase = trade.phase()?;
         let (deadline, reason) = match phase {
+            Phase::WaitingHold => (trade.route_by(), None),
             Phase::AwaitingRoute | Phase::WaitingFiat => (trade.pay_by(), Some(FIAT_WINDOW_CLOSED)),
             // A dispute opened before fiat is marked sent keeps the fiat deadline.
             Phase::Disputed if trade.fiat_sent_at.is_none() => {
@@ -592,8 +671,9 @@ impl<F: FiberRpc + 'static> Engine<F> {
         if let Some(outbound) = self.settle_if_buyer_paid(trade).await? {
             return Ok(outbound);
         }
-        self.db
-            .set_trade_state(&trade.id, Phase::Refunding.as_str())?;
+        if !self.db.enter_refunding(&trade.id)? {
+            return Ok(Vec::new());
+        }
         self.drop_preimage(trade).await?;
         let acknowledged = self
             .db
@@ -1533,7 +1613,9 @@ impl<F: FiberRpc + 'static> Engine<F> {
         order: &Order,
         trade: &Trade,
     ) -> Result<Vec<Outbound>> {
-        self.finish_terminal(order, trade, Phase::Canceled)?;
+        if !self.finish_terminal(order, trade, Phase::Canceled)? {
+            return Ok(Vec::new());
+        }
         if let Err(error) = self.drop_preimage(trade).await {
             warn!(%error, trade_id = %trade.id, "remove preimage");
         }
@@ -1550,10 +1632,29 @@ impl<F: FiberRpc + 'static> Engine<F> {
         Ok(self.db.get_preimage(hash)?.is_some())
     }
 
-    pub(crate) fn finish_terminal(&self, order: &Order, trade: &Trade, phase: Phase) -> Result<()> {
+    pub(crate) fn finish_terminal(
+        &self,
+        order: &Order,
+        trade: &Trade,
+        phase: Phase,
+    ) -> Result<bool> {
         let restore = phase.returns_slice().then_some(trade.shannons);
         self.db
             .finish_trade(&order.id, &trade.id, phase.as_str(), restore)
+    }
+
+    /// Conditional release. `Err(reason)` is the refusal when the row did not move.
+    pub(crate) fn start_release(&self, trade_id: &str) -> Result<Result<(), &'static str>> {
+        let now = unix_now();
+        if self.db.begin_release(trade_id, now)? {
+            return Ok(Ok(()));
+        }
+        let Some(trade) = self.db.get_trade(trade_id)? else {
+            bail!("trade {trade_id} not found");
+        };
+        Ok(Err(release_refusal(&trade, now).unwrap_or(
+            "release is only valid after fiat is sent or during a dispute",
+        )))
     }
 
     pub(crate) async fn refund_due_outbound(&self, trade: &Trade) -> Result<Option<Vec<Outbound>>> {
@@ -1822,6 +1923,9 @@ fn payout_invoice_ok(
     currency: &str,
     shannons: u128,
 ) -> Result<(), &'static str> {
+    if parsed.has_udt {
+        return Err("payout invoice is a UDT invoice, not CKB");
+    }
     if parsed.currency != currency {
         return Err("payout invoice currency does not match this node");
     }
@@ -1877,6 +1981,7 @@ mod tests {
         expires_at_ms: StdMutex<Option<i64>>,
         probe_error: StdMutex<Option<String>>,
         probe_preimage: StdMutex<bool>,
+        udt: StdMutex<bool>,
     }
 
     impl FakeFiber {
@@ -1906,6 +2011,7 @@ mod tests {
                 expires_at_ms: StdMutex::new(None),
                 probe_error: StdMutex::new(None),
                 probe_preimage: StdMutex::new(false),
+                udt: StdMutex::new(false),
             }
         }
     }
@@ -1967,6 +2073,7 @@ mod tests {
                 hash_algorithm,
                 final_tlc_expiry_delta_ms: *self.final_delta_ms.lock().expect("final delta"),
                 expires_at_ms: *self.expires_at_ms.lock().expect("expires"),
+                has_udt: *self.udt.lock().expect("udt"),
             })
         }
     }
@@ -2172,6 +2279,172 @@ mod tests {
         assert!(replies_contain(&expired, EXPIRED));
         let order = engine.db.get_order("order").unwrap().unwrap();
         assert_eq!(order.available_shannons, 1_100_000_000);
+    }
+
+    #[tokio::test]
+    async fn a_received_hold_expires_once_when_the_tlc_is_gone() {
+        let (engine, fiber) = fake_engine("Received");
+        engine
+            .db
+            .set_trade_state("trade", Phase::Refunding.as_str())
+            .unwrap();
+        engine
+            .db
+            .set_hold_expires_at_ms("trade", unix_now_ms() - 1_000)
+            .unwrap();
+        *fiber.inbound_missing.lock().unwrap() = true;
+        *fiber.get_payment_missing.lock().unwrap() = true;
+        let expired = engine.on_hold_status("trade").await.unwrap();
+        assert!(replies_contain(&expired, EXPIRED));
+        assert_eq!(
+            engine.db.get_trade("trade").unwrap().unwrap().state,
+            Phase::Expired.as_str()
+        );
+        assert_eq!(
+            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            1_100_000_000
+        );
+        let again = engine.on_hold_status("trade").await.unwrap();
+        assert!(again.is_empty());
+        assert_eq!(
+            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            1_100_000_000
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_cancel_does_not_credit_the_slice_again() {
+        let (engine, _) = fake_engine("Cancelled");
+        let trade = engine.db.get_trade("trade").unwrap().unwrap();
+        let order = engine.db.get_order("order").unwrap().unwrap();
+        let canceled = engine.on_hold_status("trade").await.unwrap();
+        assert!(replies_contain(&canceled, CANCELED));
+        assert_eq!(
+            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            1_100_000_000
+        );
+        let again = engine.complete_cancel(&order, &trade).await.unwrap();
+        assert!(again.is_empty());
+        assert_eq!(
+            engine.db.get_trade("trade").unwrap().unwrap().state,
+            Phase::Canceled.as_str()
+        );
+        assert_eq!(
+            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            1_100_000_000
+        );
+    }
+
+    #[tokio::test]
+    async fn a_later_probe_still_hits_the_refund_clock() {
+        let (engine, fiber) = fake_engine("Received");
+        *fiber.probe_preimage.lock().unwrap() = true;
+        let waiting = engine.on_hold_status("trade").await.unwrap();
+        assert!(waiting.is_empty());
+        let trade = engine.db.get_trade("trade").unwrap().unwrap();
+        assert_eq!(trade.state, Phase::WaitingHold.as_str());
+        assert!(!trade.fiat_opened);
+        assert!(engine.db.get_preimage("hash").unwrap().is_none());
+        let locked_at = trade.hold_received_at;
+        let retry = engine.on_hold_status("trade").await.unwrap();
+        assert!(retry.is_empty());
+        let trade = engine.db.get_trade("trade").unwrap().unwrap();
+        assert_eq!(trade.hold_received_at, locked_at);
+        assert_eq!(trade.state, Phase::WaitingHold.as_str());
+
+        engine
+            .db
+            .set_hold_expires_at_ms("trade", unix_now_ms())
+            .unwrap();
+        *fiber.get_payment_missing.lock().unwrap() = true;
+        let refunding = engine.on_hold_status("trade").await.unwrap();
+        assert!(replies_contain(&refunding, REFUNDING));
+        assert_eq!(
+            engine.db.get_trade("trade").unwrap().unwrap().state,
+            Phase::Refunding.as_str()
+        );
+        assert!(engine.db.get_preimage("hash").unwrap().is_none());
+        assert_eq!(
+            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            1_000_000_000
+        );
+
+        *fiber.inbound_missing.lock().unwrap() = true;
+        let expired = engine.on_hold_status("trade").await.unwrap();
+        assert!(replies_contain(&expired, EXPIRED));
+        assert_eq!(
+            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            1_100_000_000
+        );
+    }
+
+    #[tokio::test]
+    async fn an_inflight_payout_is_not_expired_when_the_tlc_is_gone() {
+        let (engine, fiber) = fake_engine("Received");
+        engine
+            .db
+            .set_trade_state("trade", Phase::Refunding.as_str())
+            .unwrap();
+        engine
+            .db
+            .set_hold_expires_at_ms("trade", unix_now_ms())
+            .unwrap();
+        engine
+            .db
+            .set_payout("trade", "buyer-invoice", Some("hash"))
+            .unwrap();
+        *fiber.inbound_missing.lock().unwrap() = true;
+        *fiber.payment_status.lock().unwrap() = "Inflight".into();
+        let waiting = engine.on_hold_status("trade").await.unwrap();
+        assert!(waiting.is_empty());
+        assert_eq!(
+            engine.db.get_trade("trade").unwrap().unwrap().state,
+            Phase::Refunding.as_str()
+        );
+        assert_eq!(
+            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            1_000_000_000
+        );
+    }
+
+    #[tokio::test]
+    async fn a_udt_invoice_is_rejected() {
+        let (engine, fiber) = fake_engine("Open");
+        *fiber.udt.lock().unwrap() = true;
+        engine
+            .db
+            .set_trade_state("trade", Phase::WaitingInvoice.as_str())
+            .unwrap();
+        let trade = engine.db.get_trade("trade").unwrap().unwrap();
+        let rejected = engine
+            .bind_buyer_hold(&trade, "buyer-invoice")
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(rejected.contains("UDT"));
+        assert_eq!(
+            engine.db.get_trade("trade").unwrap().unwrap().state,
+            Phase::WaitingInvoice.as_str()
+        );
+
+        engine
+            .db
+            .set_trade_state("trade", Phase::Releasing.as_str())
+            .unwrap();
+        engine
+            .db
+            .set_payout("trade", "buyer-invoice", None)
+            .unwrap();
+        let outbound = engine.on_payout_status("trade").await.unwrap();
+        assert!(replies_contain(&outbound, NEW_INVOICE));
+        assert_eq!(*fiber.send_count.lock().unwrap(), 0);
+        let reason = outbound.iter().find_map(|item| match item {
+            Outbound::Reply { envelope, .. } if envelope.action == NEW_INVOICE => {
+                envelope.decode_payload::<NewInvoicePayload>().ok()
+            }
+            _ => None,
+        });
+        assert!(reason.is_some_and(|payload| payload.reason.contains("UDT")));
     }
 
     #[tokio::test]
@@ -3504,6 +3777,7 @@ mod tests {
             hash_algorithm: HashAlgorithm::CkbHash,
             final_tlc_expiry_delta_ms: crate::MIN_TLC_EXPIRY_LIMIT_MS,
             expires_at_ms: None,
+            has_udt: false,
         };
         assert!(payout_invoice_ok(&invoice, "Fibt", 10).is_ok());
         assert!(payout_invoice_ok(&invoice, "Fibb", 10).is_err());
@@ -3517,6 +3791,14 @@ mod tests {
             ..wrong
         };
         assert!(payout_invoice_ok(&open, "Fibt", 10).is_err());
+        let udt = ParsedInvoice {
+            has_udt: true,
+            ..open
+        };
+        assert_eq!(
+            payout_invoice_ok(&udt, "Fibt", 10),
+            Err("payout invoice is a UDT invoice, not CKB")
+        );
     }
 
     #[tokio::test]
@@ -3865,14 +4147,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_tlc_does_not_start_the_fiat_window() {
+    async fn a_received_hold_with_no_tlc_and_no_clock_returns_the_slice() {
         let (engine, fiber) = fake_engine("Received");
         *fiber.inbound_missing.lock().unwrap() = true;
-        let waiting = engine.on_hold_status("trade").await.unwrap();
-        assert!(waiting.is_empty());
+        let expired = engine.on_hold_status("trade").await.unwrap();
+        assert!(replies_contain(&expired, EXPIRED));
+        assert!(!replies_contain(&expired, WAITING_FIAT));
         let trade = engine.db.get_trade("trade").unwrap().unwrap();
-        assert_eq!(trade.state, Phase::WaitingHold.as_str());
-        assert!(trade.hold_expires_at_ms.is_none());
+        assert_eq!(trade.state, Phase::Expired.as_str());
+        assert_eq!(
+            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            1_100_000_000
+        );
+        let again = engine.on_hold_status("trade").await.unwrap();
+        assert!(again.is_empty());
+        assert_eq!(
+            engine.db.get_order("order").unwrap().unwrap().available_shannons,
+            1_100_000_000
+        );
     }
 
     #[tokio::test]
@@ -4408,6 +4700,8 @@ mod tests {
             .unwrap();
 
         pay_hold(&ctx, &hold_invoice, &hash).await;
+        let info = ctx.fiber.get_invoice(&hash).await.unwrap();
+        assert_eq!(info.status, "Received");
         let waiting = ctx.engine.on_hold_status(&trade_id).await.unwrap();
         assert!(replies_contain(&waiting, WAITING_FIAT));
 

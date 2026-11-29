@@ -41,7 +41,7 @@ waiting-hold → awaiting-route ⇄ waiting-fiat → fiat-sent → releasing →
                                                  disputed → releasing | refunding → expired
 ```
 
-Also: `canceled` (hold still Open), `refunding` / `expired` on timelock.
+Also: `canceled` (hold still Open). Fiber reports `Expired` only for an unpaid `Open` invoice past its wall-clock expiry. A locked hold stays `Received` until it is settled or the inbound TLC leaves the channel. Once the trade window has ended and that TLC is gone, the trade moves `refunding` → `expired` and the slice returns to the book.
 
 ## What it does today
 
@@ -53,7 +53,7 @@ Also: `canceled` (hold still Open), `refunding` / `expired` on timelock.
 - SQLite for orders, trades, and processed events. The preimage is removed from the daemon database after settle; the watchtower copy remains for channel safety.
 - `twine-push`, which wakes a phone without putting trade content in the notification.
 - Host docs in `DEPLOY.md` and a Fiber node image under `docker/`.
-- Trampoline payout invoices are parsed and paid with `trampoline_hops`, including the dry-run route check.
+- Trampoline payout invoices are paid by passing the invoice string, so Fiber copies the payment secret, plus `trampoline_hops` when the invoice has a hint. The local decoder is only the fallback when Fiber refuses an unknown attribute. The dry-run route check uses the same payment.
 
 There is no fee, no rating aggregate, no bond, no UDT market, no `twine-cli`, and no coordinator Docker image yet.
 
@@ -118,7 +118,7 @@ The Flutter app already posts, takes, cancels, chats, attaches a receipt, opens 
 
 ### 5. Operator and routing polish
 
-The daemon pays the buyer and watches the hold. Trampoline invoices are already paid with `trampoline_hops`. `graph_nodes` and `graph_channels` are the pre-take check in section 1. Opening, funding, backing up, rebalancing, and auto-accepting channels stay `fnn` commands.
+The daemon pays the buyer and watches the hold. A trampoline invoice is paid by passing that invoice string, so Fiber copies the payment secret, and `trampoline_hops`. `graph_nodes` and `graph_channels` are the pre-take check in section 1. Opening, funding, backing up, rebalancing, and auto-accepting channels stay `fnn` commands.
 
 - **`hop_hints`** on the payout, so a buyer behind a private last hop can still be reached. Fiber treats a hint as a hint. The route may still go elsewhere.
 - **`subscribe_store_changes`** on the Fiber websocket, so hold and payment updates arrive as events. Polling `get_invoice` and `list_channels` remains the fallback.

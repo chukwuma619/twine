@@ -70,6 +70,9 @@ pub const MIN_TLC_EXPIRY_LIMIT_MS: u64 = FIBER_TLC_EXPIRY_DELAY_MS;
 /// Per-thousand routing-fee cap on `send_payment`. Fiber's default is 5.
 pub const MAX_FEE_RATE: u64 = 5;
 
+/// Trampoline payouts use a higher `max_fee_rate` and matching `max_fee_amount`.
+pub const TRAMPOLINE_MAX_FEE_RATE: u64 = 20;
+
 pub const TESTNET_INVOICE_CURRENCY: &str = "Fibt";
 
 pub const MAINNET_INVOICE_CURRENCY: &str = "Fibb";
