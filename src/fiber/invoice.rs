@@ -186,7 +186,10 @@ impl InvoiceRpc for HttpFiber {
 
 /// True when Fiber's parse error is molecule `UnknownItem` (attr 10 on 0.9.1 / 0.10.0).
 pub(crate) fn fiber_refuses_unknown_invoice_attr(error: &anyhow::Error) -> bool {
-    error.to_string().to_ascii_lowercase().contains("unknown id")
+    error
+        .to_string()
+        .to_ascii_lowercase()
+        .contains("unknown id")
 }
 
 fn parsed_from_hinted(hinted: &super::HintedInvoice) -> Result<ParsedInvoice> {
@@ -266,10 +269,12 @@ mod tests {
             hash_algorithm: 0,
             trampoline_hint: format!("03{}", "33".repeat(32)),
         };
-        assert!(parsed_from_hinted(&hinted)
-            .unwrap_err()
-            .to_string()
-            .contains("missing an amount"));
+        assert!(
+            parsed_from_hinted(&hinted)
+                .unwrap_err()
+                .to_string()
+                .contains("missing an amount")
+        );
     }
 
     #[test]

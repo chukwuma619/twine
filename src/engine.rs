@@ -253,7 +253,8 @@ impl<F: FiberRpc + 'static> Engine<F> {
         let order = self.require_order(&trade.order_id)?;
         // Fiber Expired is Open + wall-clock only; Received stays settleable. Paid or a
         // successful payout during release should settle locally before we expire.
-        if status == InvoiceStatus::Paid && matches!(phase, Phase::Releasing | Phase::AwaitingInvoice)
+        if status == InvoiceStatus::Paid
+            && matches!(phase, Phase::Releasing | Phase::AwaitingInvoice)
         {
             if let Some(outbound) = self.finish_hold_after_payout(&trade).await? {
                 return Ok(outbound);
@@ -630,8 +631,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
         }
         match self.fiber.get_payment(hash).await {
             Ok(payment) if payment.status == "Success" => Ok(Some(
-                self.settle_hold(trade, payment.preimage.as_deref())
-                    .await?,
+                self.settle_hold(trade, payment.preimage.as_deref()).await?,
             )),
             Ok(_) => Ok(None),
             Err(error) if payment_missing(&error) => Ok(None),
@@ -2510,14 +2510,7 @@ mod tests {
     async fn fiat_sent_during_a_dispute_starts_the_release_clock() {
         let (engine, _) = fake_engine("Received");
         engine.on_hold_status("trade").await.unwrap();
-        assert!(
-            engine
-                .db
-                .get_trade("trade")
-                .unwrap()
-                .unwrap()
-                .fiat_opened
-        );
+        assert!(engine.db.get_trade("trade").unwrap().unwrap().fiat_opened);
         engine
             .handle(
                 "buyer",
@@ -3252,10 +3245,7 @@ mod tests {
     #[tokio::test]
     async fn restart_rearms_a_claimable_hold_and_settles_a_refund_with_preimage() {
         let (engine, fiber) = fake_engine("Received");
-        engine
-            .db
-            .insert_preimage("hash", "preimage")
-            .unwrap();
+        engine.db.insert_preimage("hash", "preimage").unwrap();
         engine
             .db
             .set_trade_state("trade", Phase::WaitingFiat.as_str())
@@ -4088,10 +4078,7 @@ mod tests {
         let (engine, fiber) = fake_engine("Received");
         recorded_payout(&engine, &fiber, "Failed", Some("payment hash mismatch"));
         engine.on_payout_status("trade").await.unwrap();
-        engine
-            .db
-            .set_fiat_acknowledged("trade", true)
-            .unwrap();
+        engine.db.set_fiat_acknowledged("trade", true).unwrap();
         let outbound = engine
             .handle(
                 "buyer",

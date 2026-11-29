@@ -252,8 +252,8 @@ fn read_u32(buf: &[u8], at: usize) -> Result<u32> {
 #[cfg(test)]
 pub(crate) mod test_invoice {
     use super::*;
-    use arcode::bitbit::BitWriter;
     use arcode::ArithmeticEncoder;
+    use arcode::bitbit::BitWriter;
     use bech32::{ToBase32, encode, u5};
     use std::io::Cursor;
 
@@ -278,7 +278,10 @@ pub(crate) mod test_invoice {
                 &delta.to_le_bytes(),
             ));
         }
-        attrs.push(encode_union(ATTR_PAYEE_PUBLIC_KEY, &encode_pubkey_attr(payee)));
+        attrs.push(encode_union(
+            ATTR_PAYEE_PUBLIC_KEY,
+            &encode_pubkey_attr(payee),
+        ));
         attrs.push(encode_union(ATTR_HASH_ALGORITHM, &[hash_algorithm]));
         attrs.push(encode_union(
             ATTR_TRAMPOLINE_ROUTE_HINT,

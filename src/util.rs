@@ -605,11 +605,7 @@ pub(crate) mod support {
         }
     }
 
-    pub async fn take(
-        ctx: &TestContext,
-        buyer: &str,
-        order_id: &str,
-    ) -> (String, String, String) {
+    pub async fn take(ctx: &TestContext, buyer: &str, order_id: &str) -> (String, String, String) {
         let payout_node = ctx.buyer.as_ref().unwrap_or(&ctx.fiber);
         let payout = payout_node
             .new_payout_invoice(100_000_000, "twine payout", crate::MIN_TLC_EXPIRY_LIMIT_MS)
