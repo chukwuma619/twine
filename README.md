@@ -7,7 +7,7 @@ This repository is the coordinator:
 | Piece | What it is |
 | --- | --- |
 | `twine-daemon` | Rust trade engine. Talks to traders over Nostr and to one Fiber node over JSON-RPC. |
-| `docker/` | Fiber (`fnn` 0.10.0) image used by the operator hub. |
+| `docker/` | Fiber (`fnn` 0.10.1) image used by the operator hub. |
 | `DEPLOY.md` | VPS install for Fiber and the daemon. |
 
 Related repos: [twine-push](https://github.com/chukwuma619/twine-push) (content-free FCM doorbell), the [Flutter client](https://github.com/chukwuma619/twine_app), and the early [twine-web](https://github.com/chukwuma619/twine-web) download site. 
@@ -59,7 +59,7 @@ There is no fee, no rating aggregate, no bond, no UDT market, no `twine-cli`, an
 
 ## Planned
 
-Items already live are not repeated here: hold escrow, the dry-run route gate, trampoline invoices, disputes, kinds `31420` / `31421` / `31422`, the push doorbell, and the Flutter client’s book, chat, receipt photo, dispute-open, and platform keystore. Ordered by what lets a stranger finish one fiat trade, then by what lets someone else run that desk. Checked against Fiber `v0.10.0`. A payout is one payment under the buyer’s hash. The coordinator never holds a preimage for locked CKB. Channel open, backup, rebalance, and auto-accept stay on the operator’s Fiber node. Later is what is worth doing once people are trading.
+Items already live are not repeated here: hold escrow, the dry-run route gate, trampoline invoices, disputes, kinds `31420` / `31421` / `31422`, the push doorbell, and the Flutter client’s book, chat, receipt photo, dispute-open, and platform keystore. Ordered by what lets a stranger finish one fiat trade, then by what lets someone else run that desk. Checked against Fiber `v0.10.1`. A payout is one payment under the buyer’s hash. The coordinator never holds a preimage for locked CKB. Channel open, backup, rebalance, and auto-accept stay on the operator’s Fiber node. Later is what is worth doing once people are trading.
 
 ### 1. Unblock trades
 
@@ -87,7 +87,7 @@ The Flutter app already posts, takes, cancels, chats, attaches a receipt, opens 
 ### 3. Run a real hub
 
 - **Protocol version** on kind `31421` and on kind `4242`, with the same check in CLI `schema`. The shipping app and a newer hub have to be able to refuse each other on purpose.
-- **Coordinator Docker image** and docs for a third-party operator. The Fiber image under `docker/` is already `fnn` 0.10.0. Those docs point at Fiber’s `admin.backup` for the node store. The daemon does not keep a second copy of channel state.
+- **Coordinator Docker image** and docs for a third-party operator. The Fiber image under `docker/` is already `fnn` 0.10.1. Those docs point at Fiber’s `admin.backup` for the node store. The daemon does not keep a second copy of channel state.
 - **Hub health** on that same `31421` event: Fiber RPC reachable, channels open, a recent payout-path dry-run succeeded, relays reachable. Refresh it on a clock so a client can skip a dead desk before a hold locks. Capacity is the fields from section 1. Keeping this event fresh is the public hub.
 - **Ad expiry** on the daemon clock, for maker posts that are not refreshed. Also set a NIP-40 `expiration` tag for relays that honor it. The daemon clock is the authority. NIP-40 is still a draft, and a relay may keep the event.
 - **Maintenance mode.** Block new takes while in-flight holds settle or expire.
@@ -211,7 +211,7 @@ make e2e-down   # stop nodes
 | Path | What it is |
 | --- | --- |
 | `src/` | Daemon: trade engine (`engine.rs`), action handlers (`app/`), Nostr, Fiber RPC, SQLite, state machine (`state.rs`). |
-| `tests/e2e/` | Multi-`fnn` e2e harness wrapping a Fiber v0.10.0 checkout. |
+| `tests/e2e/` | Multi-`fnn` e2e harness wrapping a Fiber v0.10.1 checkout. |
 | `docker/` | Fiber node image. |
 | `config/` | Fiber config templates used with the image. |
 | `DEPLOY.md` | VPS install for the daemon and Fiber. |

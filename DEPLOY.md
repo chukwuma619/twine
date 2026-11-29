@@ -1,6 +1,6 @@
 # Deploy
 
-A Twine host runs two processes on one machine: a Fiber node (`nervos/fiber:0.10.0`) and `twine-daemon`. Traders reach the daemon through Nostr. They open a Fiber channel to port **8230**. Fiber's JSON-RPC stays on `127.0.0.1:8229`. Ports `8227` and `8228` stay free for Fiber Studio.
+A Twine host runs two processes on one machine: a Fiber node (`nervos/fiber:0.10.1`) and `twine-daemon`. Traders reach the daemon through Nostr. They open a Fiber channel to port **8230**. Fiber's JSON-RPC stays on `127.0.0.1:8229`. Ports `8227` and `8228` stay free for Fiber Studio.
 
 systemd passes the daemon its environment from `/opt/twine/.env`. Variable meanings are in the [README](README.md#configuration).
 
@@ -117,7 +117,7 @@ sudo docker run -d --name fiber-node --restart unless-stopped \
   --env-file /opt/twine/secrets/fiber.env \
   -e RUST_LOG=info \
   -v /opt/twine/fiber-node:/fiber \
-  nervos/fiber:0.10.0
+  nervos/fiber:0.10.1
 ```
 
 The first start writes `fiber-node/config.yml`. On testnet that file points at `https://testnet.ckbapp.dev/`. Decrypting the key can take about half a minute. Continue once the container is `Up` and the config file exists. If the container is not `Up`, `sudo docker logs --tail 50 fiber-node` prints the reason.
@@ -143,7 +143,7 @@ Continue when the address line is uncommented and shows your public IP. Leave th
 
 ## RPC token
 
-Still on the VPS. `biscuit-cli` 0.6.0-beta.2 matches the token format Fiber 0.10.0 checks. `-j1` keeps the compile inside the memory above.
+Still on the VPS. `biscuit-cli` 0.6.0-beta.2 matches the token format Fiber 0.10.1 checks. `-j1` keeps the compile inside the memory above.
 
 ```bash
 . "$HOME/.cargo/env"
@@ -272,7 +272,7 @@ sudo systemctl restart twine
 sudo journalctl -u twine -f
 ```
 
-Ctrl-C stops the log. Fiber stays on `0.10.0`.
+Ctrl-C stops the log. Fiber stays on `0.10.1`.
 
 ## Keep these together
 
@@ -306,9 +306,9 @@ cargo build --release -j1
 sudo systemctl restart twine
 ```
 
-### Fiber → `0.10.0`
+### Fiber → `0.10.1`
 
-Twine pins `nervos/fiber:0.10.0` ([release notes](https://github.com/nervosnetwork/fiber/releases/tag/v0.10.0)). This release introduces V2 P2P messaging: existing V1 channels keep working, but **new channels cannot open against nodes still on older Fiber**. Prefer both sides on `0.10.0` before opening channels. Back up the store before replacing the container. Keep the same `fiber-node/` bind mount so channels migrate in place; do not delete the store.
+Twine pins `nervos/fiber:0.10.1` ([release notes](https://github.com/nervosnetwork/fiber/releases/tag/v0.10.1)). This patch hardens V2 shutdown and reestablishment, and aborts an unconfirmed external-funding channel when its input is spent. The store, biscuit token, and RPC port stay the same. Back up the store before replacing the container. Keep the same `fiber-node/` bind mount so channels migrate in place; do not delete the store.
 
 Pause open desk activity first (no live holds/payouts). Then on the VPS:
 
@@ -324,14 +324,14 @@ sudo tar -C /opt/twine -czf "/opt/twine/fiber-node-backup-$(date -u +%Y%m%dT%H%M
 ls -lh /opt/twine/fiber-node-backup-*.tgz
 
 # 4. Pull the new image and recreate the container with the same mounts/env.
-sudo docker pull nervos/fiber:0.10.0
+sudo docker pull nervos/fiber:0.10.1
 sudo docker rm fiber-node
 sudo docker run -d --name fiber-node --restart unless-stopped \
   --network host \
   --env-file /opt/twine/secrets/fiber.env \
   -e RUST_LOG=info \
   -v /opt/twine/fiber-node:/fiber \
-  nervos/fiber:0.10.0
+  nervos/fiber:0.10.1
 ```
 
 Watch startup. Key decrypt can take about half a minute. Built-in store migrations run when `fnn` opens the existing directory:
@@ -351,7 +351,7 @@ curl -sS http://127.0.0.1:8229 \
 sudo docker exec fiber-node fnn-cli --auth-token "$(tr -d '\n' < /opt/twine/secrets/rpc-token)" info
 ```
 
-If the container exits or migration fails, restore the tarball, put the previous image tag back (`0.10.0-rc3` or `0.9.1`), and reopen an issue with the log. Do not wipe `fiber-node/` to “fix” a failed start.
+If the container exits or migration fails, restore the tarball, put the previous image tag back (`0.10.0`), and reopen an issue with the log. Do not wipe `fiber-node/` to “fix” a failed start.
 
 When RPC answers, bring the daemon back (and refresh Twine binaries if you have not pulled yet):
 
