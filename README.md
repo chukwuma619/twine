@@ -2,16 +2,15 @@
 
 Twine is a non-custodial peer-to-peer desk for Nervos CKB. Traders pay each other in fiat outside the protocol. CKB stays in each trader's own Fiber wallet. The coordinator never holds fiat and never holds a key that can spend locked CKB.
 
-This repository is the coordinator stack:
+This repository is the coordinator:
 
 | Piece | What it is |
 | --- | --- |
 | `twine-daemon` | Rust trade engine. Talks to traders over Nostr and to one Fiber node over JSON-RPC. |
-| `twine-push` | Content-free FCM doorbell so a phone can wake without trade data in the notification. |
 | `docker/` | Fiber (`fnn` 0.10.0) image used by the operator hub. |
-| `DEPLOY.md` | VPS install for Fiber, the daemon, and push. |
+| `DEPLOY.md` | VPS install for Fiber and the daemon. Push install is in [`twine-push`](../twine-push/DEPLOY.md). |
 
-Related repos: the [Flutter client](https://github.com/chukwuma619/twine_app) and the early [twine-web](https://github.com/chukwuma619/twine-web) download site. 
+Related projects: [`twine-push`](../twine-push) (content-free FCM doorbell, its own tree beside this repo), the [Flutter client](https://github.com/chukwuma619/twine_app), and the early [twine-web](https://github.com/chukwuma619/twine-web) download site. 
 
 ## Why Twine
 
@@ -189,7 +188,7 @@ Export these before `cargo run`. On a VPS, systemd loads the same variables. See
 | `TWINE_COINGECKO_API_KEY` | no | Demo key sent as `x-cg-demo-api-key`. Empty uses the keyless API, which shares an IP rate limit. |
 | `RUST_LOG` | no | Tracing filter. Default `info`. |
 
-`twine-push` is a separate crate. It is not started by `cargo run` in the repo root.
+`twine-push` is a separate project beside this repo. Run it from that directory. Install is in its [DEPLOY.md](../twine-push/DEPLOY.md). Its variables:
 
 | Variable | Required | Meaning |
 | --- | --- | --- |
@@ -219,10 +218,10 @@ make e2e        # start nodes, then cargo test -- --ignored
 make e2e-down   # stop nodes
 ```
 
-Push doorbell:
+Push doorbell, from the sibling [`twine-push`](../twine-push) directory:
 
 ```bash
-cd twine-push
+cd ../twine-push
 cargo run --release
 ```
 
@@ -231,8 +230,7 @@ cargo run --release
 | Path | What it is |
 | --- | --- |
 | `src/` | Daemon: trade engine (`engine.rs`), action handlers (`app/`), Nostr, Fiber RPC, SQLite, state machine (`state.rs`). |
-| `twine-push/` | Content-free FCM doorbell. |
 | `tests/e2e/` | Multi-`fnn` e2e harness wrapping a Fiber v0.10.0 checkout. |
 | `docker/` | Fiber node image. |
 | `config/` | Fiber config templates used with the image. |
-| `DEPLOY.md` | VPS install for the daemon, Fiber, and `twine-push`. |
+| `DEPLOY.md` | VPS install for the daemon and Fiber. Push install is in the sibling `twine-push` project. |
