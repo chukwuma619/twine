@@ -48,21 +48,18 @@ pub fn hold_lock_shannons(principal: u128, via_trampoline: bool) -> Result<u128>
         .context("hold amount overflows")
 }
 
-pub fn normalize_payment_details(value: &str) -> Result<String, &'static str> {
-    let details = value.trim();
-    if details.is_empty() {
-        return Err("payment details are required");
+pub fn normalize_payment_method(value: &str) -> Result<String, &'static str> {
+    let method = value.trim();
+    if method.is_empty() {
+        return Err("payment method is required");
     }
-    if details.chars().count() > crate::MAX_PAYMENT_DETAILS_CHARS {
-        return Err("payment details are too long");
+    if method.chars().count() > crate::MAX_PAYMENT_METHOD_CHARS {
+        return Err("payment method is too long");
     }
-    if details
-        .chars()
-        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
-    {
-        return Err("payment details contain an unsupported character");
+    if method.chars().any(|ch| ch.is_control()) {
+        return Err("payment method contains an unsupported character");
     }
-    Ok(details.to_string())
+    Ok(method.to_string())
 }
 
 /// When the trade's clocks treat the hold as ending. A seller paying over many hops can
@@ -639,7 +636,7 @@ pub(crate) mod support {
                         price_per_ckb: "1000".into(),
                         min: "1000".into(),
                         max: "10000".into(),
-                        payment_details: "0123456789".into(),
+                        payment_method: "Bank transfer".into(),
                     })
                     .unwrap(),
             )

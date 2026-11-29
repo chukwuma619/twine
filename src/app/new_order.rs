@@ -25,8 +25,8 @@ pub(crate) async fn on_new_order<F: FiberRpc + 'static>(
     if Side::parse(payload.side.trim()) != Some(Side::Sell) {
         return Ok(vec![cant_do(sender, None, "side must be sell")]);
     }
-    let payment_details = match crate::normalize_payment_details(&payload.payment_details) {
-        Ok(details) => details,
+    let payment_method = match crate::normalize_payment_method(&payload.payment_method) {
+        Ok(method) => method,
         Err(error) => return Ok(vec![cant_do(sender, None, error)]),
     };
     let available = match validate_new_order(
@@ -52,7 +52,7 @@ pub(crate) async fn on_new_order<F: FiberRpc + 'static>(
         status: OrderStatus::Open.as_str().into(),
         hold_secs: crate::HOLD_SECS,
         reserved_shannons: 0,
-        payment_details,
+        payment_method,
     };
     engine.db.insert_order(&order)?;
     Ok(vec![Outbound::PublicOrder(order.public())])

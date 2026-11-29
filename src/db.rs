@@ -151,9 +151,10 @@ impl Db {
             [],
         );
         let _ = conn.execute(
-            "ALTER TABLE orders ADD COLUMN payment_details TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute("ALTER TABLE orders DROP COLUMN payment_details", []);
         let _ = conn.execute("DROP TABLE IF EXISTS payment_methods", []);
         let _ = conn.execute("DROP TABLE IF EXISTS supported_payment_methods", []);
         for column in [
@@ -197,7 +198,7 @@ impl Db {
             "INSERT INTO orders (
                 id, side, maker_nostr, maker_fiber,
                 available_shannons, fiat_currency, price_per_ckb, min, max,
-                status, hold_secs, payment_details
+                status, hold_secs, payment_method
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 order.id,
@@ -211,7 +212,7 @@ impl Db {
                 order.max,
                 order.status,
                 i64::try_from(order.hold_secs).context("hold does not fit sqlite integer")?,
-                order.payment_details,
+                order.payment_method,
             ],
         )?;
         tx.commit()?;
@@ -223,7 +224,7 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, side, maker_nostr, maker_fiber,
                     available_shannons, fiat_currency, price_per_ckb, min, max,
-                    status, hold_secs, payment_details
+                    status, hold_secs, payment_method
              FROM orders WHERE id = ?1",
         )?;
         let order = stmt
@@ -241,7 +242,7 @@ impl Db {
                     status: row.get(9)?,
                     hold_secs: read_u64(row.get(10)?, 10)?,
                     reserved_shannons: 0,
-                    payment_details: row.get(11)?,
+                    payment_method: row.get(11)?,
                 })
             })
             .optional()?;
@@ -1095,7 +1096,7 @@ mod tests {
             status: OrderStatus::Open.as_str().into(),
             hold_secs: 36 * 3_600,
             reserved_shannons: 0,
-            payment_details: "0123456789".into(),
+            payment_method: "Bank transfer".into(),
         }
     }
 

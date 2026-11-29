@@ -127,7 +127,7 @@ pub const OUTCOME_BUYER_UNPAID: &str = "buyer-unpaid";
 pub const OUTCOME_UNRESOLVED: &str = "unresolved";
 pub const OUTCOME_SETTLED: &str = "settled";
 
-pub const MAX_PAYMENT_DETAILS_CHARS: usize = 500;
+pub const MAX_PAYMENT_METHOD_CHARS: usize = 40;
 pub const FIAT_SENT_OK: &str = "fiat-sent-ok";
 pub const RELEASE_DUE: &str = "release-due";
 pub const NEW_INVOICE: &str = "new-invoice";

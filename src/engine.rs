@@ -833,7 +833,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
                         .with_payload(WaitingFiatPayload::from_trade(
                             &fresh,
                             &order.fiat_currency,
-                            &order.payment_details,
+                            &order.payment_method,
                         ))?,
                 ))
             }
@@ -2269,7 +2269,7 @@ mod tests {
             status: OrderStatus::Open.as_str().into(),
             hold_secs: crate::HOLD_SECS,
             reserved_shannons: 0,
-            payment_details: "0123456789".into(),
+            payment_method: "Bank transfer".into(),
         })
         .unwrap();
         db.insert_trade(&Trade {
@@ -2322,7 +2322,7 @@ mod tests {
         assert_eq!(details.reference, "trade");
         assert_eq!(details.seller_nostr, "seller");
         assert_eq!(details.buyer_nostr, "buyer");
-        assert_eq!(details.payment_details, "0123456789");
+        assert_eq!(details.payment_method, "Bank transfer");
         assert!(details.pay_by.is_some());
         assert!(details.release_by.is_none());
         let trade = engine.db.get_trade("trade").unwrap().unwrap();
@@ -4103,7 +4103,7 @@ mod tests {
                         price_per_ckb: "1000".into(),
                         min: "1000".into(),
                         max: "10000".into(),
-                        payment_details: "0123456789".into(),
+                        payment_method: "Bank transfer".into(),
                     })
                     .unwrap(),
             )
@@ -4197,7 +4197,7 @@ mod tests {
                         price_per_ckb: "1000".into(),
                         min: "1000".into(),
                         max: "10000".into(),
-                        payment_details: "0123456789".into(),
+                        payment_method: "Bank transfer".into(),
                     })
                     .unwrap(),
             )
@@ -4212,6 +4212,8 @@ mod tests {
         let published = serde_json::to_string(public).unwrap();
         assert!(!published.contains("maker_fiber_pubkey"));
         assert!(!published.contains("0123456789"));
+        assert!(published.contains("Bank transfer"));
+        assert_eq!(public.payment_method, "Bank transfer");
         assert_eq!(public.fiat_currency, "NGN");
         let order_id = public.order_id.clone();
 
@@ -4271,7 +4273,7 @@ mod tests {
         assert_eq!(details.fiat_currency, "NGN");
         assert_eq!(details.seller_nostr, "seller");
         assert_eq!(details.buyer_nostr, "buyer");
-        assert_eq!(details.payment_details, "0123456789");
+        assert_eq!(details.payment_method, "Bank transfer");
         assert!(details.pay_by.is_some());
         assert!(details.release_by.is_none());
 
@@ -4660,7 +4662,7 @@ mod tests {
                         price_per_ckb: "1000".into(),
                         min: "1000".into(),
                         max: "10000".into(),
-                        payment_details: "0123456789".into(),
+                        payment_method: "Bank transfer".into(),
                     })
                     .unwrap(),
             )
@@ -4684,7 +4686,7 @@ mod tests {
                 status: OrderStatus::Open.as_str().into(),
                 hold_secs: 36 * 3_600,
                 reserved_shannons: 0,
-                payment_details: "0123456789".into(),
+                payment_method: "Bank transfer".into(),
             })
             .unwrap();
         let taken = engine
@@ -4719,13 +4721,38 @@ mod tests {
                         price_per_ckb: "1000".into(),
                         min: "1000".into(),
                         max: "10000".into(),
-                        payment_details: "0123456789".into(),
+                        payment_method: "Bank transfer".into(),
                     })
                     .unwrap(),
             )
             .await
             .unwrap();
         assert!(cant_do_reason(&rejected).contains("sell"));
+    }
+
+    #[tokio::test]
+    async fn a_post_needs_a_payment_method() {
+        let fiber = Arc::new(FakeFiber::new("Open", 0));
+        let engine = Engine::new(Arc::new(Db::open_in_memory().unwrap()), fiber, None);
+        let rejected = engine
+            .handle(
+                "maker",
+                Envelope::new(NEW_ORDER)
+                    .with_payload(NewOrderPayload {
+                        side: "sell".into(),
+                        available_ckb: "10".into(),
+                        fiat_currency: "NGN".into(),
+                        price_per_ckb: "1000".into(),
+                        min: "1000".into(),
+                        max: "10000".into(),
+                        payment_method: "  ".into(),
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(cant_do_reason(&rejected).contains("payment method"));
+        assert!(engine.db.orders().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -4743,7 +4770,7 @@ mod tests {
                         price_per_ckb: "1000".into(),
                         min: "1000".into(),
                         max: "10000".into(),
-                        payment_details: "0123456789".into(),
+                        payment_method: "Bank transfer".into(),
                     })
                     .unwrap(),
             )
@@ -5009,6 +5036,7 @@ mod tests {
         assert_eq!(payload.trades[0].trade_id, "trade");
         assert_eq!(payload.trades[0].buyer_nostr, "buyer");
         assert!(payload.trades[0].lock_by.is_some());
+        assert_eq!(payload.trades[0].payment_method, "Bank transfer");
         let stranger = engine
             .handle("stranger", Envelope::new(crate::MY_TRADES))
             .await

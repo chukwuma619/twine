@@ -268,7 +268,7 @@ pub struct NewOrderPayload {
     pub price_per_ckb: String,
     pub min: String,
     pub max: String,
-    pub payment_details: String,
+    pub payment_method: String,
 }
 
 /// Someone joining a sell post. The taker buys CKB.
@@ -373,6 +373,9 @@ pub struct PublicOrder {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserved_ckb: Option<String>,
+    /// How the buyer pays. On the public book. The account is not.
+    #[serde(default)]
+    pub payment_method: String,
 }
 
 /// One published outcome for a trade.
@@ -444,12 +447,13 @@ pub struct WaitingFiatPayload {
     pub pay_by: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_by: Option<i64>,
-    /// Account the buyer pays. Copied from the post. The same text for the whole trade.
-    pub payment_details: String,
+    /// Method label from the post. The same text for the whole trade.
+    #[serde(default)]
+    pub payment_method: String,
 }
 
 impl WaitingFiatPayload {
-    pub fn from_trade(trade: &Trade, fiat_currency: &str, payment_details: &str) -> Self {
+    pub fn from_trade(trade: &Trade, fiat_currency: &str, payment_method: &str) -> Self {
         Self {
             fiat_amount: trade.fiat_amount.clone(),
             fiat_currency: fiat_currency.to_string(),
@@ -458,7 +462,7 @@ impl WaitingFiatPayload {
             buyer_nostr: trade.buyer_nostr.clone(),
             pay_by: trade.pay_by(),
             release_by: trade.release_by(),
-            payment_details: payment_details.to_string(),
+            payment_method: payment_method.to_string(),
         }
     }
 }
@@ -494,8 +498,9 @@ pub struct TradeSnapshot {
     pub release_by: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    /// Method label from the post. Public, so a reload can show it before fiat opens.
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub payment_details: String,
+    pub payment_method: String,
 }
 
 impl TradeSnapshot {
@@ -503,7 +508,7 @@ impl TradeSnapshot {
         trade: &Trade,
         fiat_currency: &str,
         hold_secs: u64,
-        payment_details: &str,
+        payment_method: &str,
     ) -> Self {
         Self {
             trade_id: trade.id.clone(),
@@ -522,7 +527,7 @@ impl TradeSnapshot {
             pay_by: trade.pay_by(),
             release_by: trade.release_by(),
             outcome: trade.outcome.clone(),
-            payment_details: payment_details.to_string(),
+            payment_method: payment_method.to_string(),
         }
     }
 }
@@ -545,7 +550,7 @@ pub struct Order {
     pub status: String,
     pub hold_secs: u64,
     pub reserved_shannons: u128,
-    pub payment_details: String,
+    pub payment_method: String,
 }
 
 impl Order {
@@ -562,6 +567,7 @@ impl Order {
             hold_hours: self.hold_secs / 3_600,
             status: self.status.clone(),
             reserved_ckb: Some(shannons_to_ckb_string(self.reserved_shannons)),
+            payment_method: self.payment_method.clone(),
         }
     }
 
@@ -693,7 +699,7 @@ mod tests {
                 price_per_ckb: "1500".into(),
                 min: "1000".into(),
                 max: "5000".into(),
-                payment_details: "0123456789".into(),
+                payment_method: "Bank transfer".into(),
             })
             .unwrap();
         let json = serde_json::to_string(&env).unwrap();
@@ -710,7 +716,8 @@ mod tests {
         assert_eq!(sell.public().maker_nostr_pubkey, "seller");
         let published = serde_json::to_string(&sell.public()).unwrap();
         assert!(!published.contains("maker_fiber_pubkey"));
-        assert!(!published.contains("0123456789"));
+        assert!(published.contains("Bank transfer"));
+        assert_eq!(sell.public().payment_method, "Bank transfer");
         assert_eq!(sell.public().hold_hours, 16);
         assert_eq!(sell.public().status, "open");
         let mut closed = sample_order("sell", "seller", "fiber-seller");
@@ -739,7 +746,7 @@ mod tests {
             status: "open".into(),
             hold_secs: 16 * 3_600,
             reserved_shannons: 0,
-            payment_details: "0123456789".into(),
+            payment_method: "Bank transfer".into(),
         }
     }
 }
