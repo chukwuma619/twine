@@ -1,6 +1,8 @@
+use crate::price::CkbRates;
 use crate::types::{Outbound, PublicOrder, TradeRecord};
 use crate::{
-    Envelope, FIBER_NODE_TAG, KIND_ACTION, KIND_FIBER_NODE, KIND_ORDER, KIND_TRADE_RECORD,
+    CKB_RATES_TAG, Envelope, FIBER_NODE_TAG, KIND_ACTION, KIND_CKB_RATES, KIND_FIBER_NODE,
+    KIND_ORDER, KIND_TRADE_RECORD,
 };
 use anyhow::{Context, Result, bail};
 use nostr::nips::nip44::{self, Version};
@@ -288,6 +290,26 @@ pub fn fiber_node_event(
         .finalize(keys)?)
 }
 
+pub fn ckb_rates_event(keys: &Keys, rates: &CkbRates) -> Result<Event> {
+    if rates.rates.is_empty() {
+        bail!("ckb rates are empty");
+    }
+    let content = serde_json::json!({
+        "published_at": rates.published_at,
+        "source": "coingecko",
+        "rates": rates.rates,
+    })
+    .to_string();
+    Ok(EventBuilder::new(Kind::from(KIND_CKB_RATES), content)
+        .tag(Tag::identifier(CKB_RATES_TAG))
+        .finalize(keys)?)
+}
+
+pub async fn publish_ckb_rates(client: &Client, keys: &Keys, rates: &CkbRates) -> Result<()> {
+    let event = ckb_rates_event(keys, rates)?;
+    publish_event(client, &event).await
+}
+
 pub async fn publish_fiber_node(
     client: &Client,
     keys: &Keys,
@@ -302,6 +324,31 @@ pub async fn publish_fiber_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ckb_rates_event_is_addressable_and_keeps_each_currency() {
+        use std::collections::BTreeMap;
+
+        let keys = Keys::generate();
+        let mut rates = BTreeMap::new();
+        rates.insert("NGN".to_string(), "6.4".to_string());
+        rates.insert("USD".to_string(), "0.0028".to_string());
+        let event = ckb_rates_event(
+            &keys,
+            &CkbRates {
+                published_at: 1_700_000_000,
+                rates,
+            },
+        )
+        .unwrap();
+        assert_eq!(event.kind, Kind::from(KIND_CKB_RATES));
+        assert_eq!(event.tags.identifier().as_deref(), Some(CKB_RATES_TAG));
+        let content: serde_json::Value = serde_json::from_str(&event.content).unwrap();
+        assert_eq!(content["published_at"], 1_700_000_000);
+        assert_eq!(content["rates"]["NGN"], "6.4");
+        assert_eq!(content["rates"]["USD"], "0.0028");
+        assert!(event.verify().is_ok());
+    }
 
     #[test]
     fn relays_with_everything_keeps_only_the_overlap() {

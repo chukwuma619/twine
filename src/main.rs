@@ -8,11 +8,12 @@ use twine_daemon::db::Db;
 use twine_daemon::engine::Engine;
 use twine_daemon::fiber::{FiberNodeInfo, HttpFiber, NodeRpc, accept_node_pubkey};
 use twine_daemon::nostr::{
-    accepted_relays, action_subscription_id, connect, connected_relay_urls, decrypt_action,
-    ensure_action_subscription, fiber_node_event, public_order_event, publish_outbounds,
-    relays_with_everything, sender_hex, wake_disconnected,
+    accepted_relays, action_subscription_id, ckb_rates_event, connect, connected_relay_urls,
+    decrypt_action, ensure_action_subscription, fiber_node_event, public_order_event,
+    publish_ckb_rates, publish_outbounds, relays_with_everything, sender_hex, wake_disconnected,
 };
-use twine_daemon::{Config, KIND_ACTION, Phase, SOLVER_WINDOW_SECS};
+use twine_daemon::price::{CkbPriceFeed, CkbRates};
+use twine_daemon::{CKB_RATE_POLL_SECS, Config, KIND_ACTION, Phase, SOLVER_WINDOW_SECS};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -64,7 +65,9 @@ async fn main() -> Result<()> {
     if let Err(error) = ensure_action_subscription(&client, keys.public_key()).await {
         warn!(%error, "action subscription failed; will retry");
     }
-    spawn_relay_maintenance(client.clone(), keys.clone(), engine.clone());
+    let rates = Arc::new(Mutex::new(None));
+    spawn_ckb_rates(client.clone(), keys.clone(), rates.clone());
+    spawn_relay_maintenance(client.clone(), keys.clone(), engine.clone(), rates);
 
     loop {
         let mut notifications = client.notifications();
@@ -142,7 +145,47 @@ async fn main() -> Result<()> {
 
 const RELAY_MAINTENANCE: Duration = Duration::from_secs(60);
 
-fn spawn_relay_maintenance(client: Client, keys: Keys, engine: Engine<HttpFiber>) {
+fn spawn_ckb_rates(client: Client, keys: Keys, cache: Arc<Mutex<Option<CkbRates>>>) {
+    tokio::spawn(async move {
+        let mut feed = match CkbPriceFeed::from_env() {
+            Ok(feed) => feed,
+            Err(error) => {
+                warn!(%error, "ckb rate client failed");
+                return;
+            }
+        };
+        loop {
+            match feed.fetch().await {
+                Ok(rates) => {
+                    info!(
+                        currencies = rates.rates.len(),
+                        published_at = rates.published_at,
+                        "ckb rates"
+                    );
+                    if let Ok(mut slot) = cache.lock() {
+                        *slot = Some(rates.clone());
+                    }
+                    if let Err(error) = publish_ckb_rates(&client, &keys, &rates).await {
+                        warn!(%error, "ckb rates publish failed");
+                    }
+                }
+                Err(error) => warn!(%error, "ckb rates unchanged"),
+            }
+            tokio::time::sleep(Duration::from_secs(CKB_RATE_POLL_SECS)).await;
+        }
+    });
+}
+
+fn cached_rates(cache: &Mutex<Option<CkbRates>>) -> Option<CkbRates> {
+    cache.lock().ok().and_then(|slot| slot.clone())
+}
+
+fn spawn_relay_maintenance(
+    client: Client,
+    keys: Keys,
+    engine: Engine<HttpFiber>,
+    rates: Arc<Mutex<Option<CkbRates>>>,
+) {
     let solver = engine.solver_pubkey().map(str::to_string);
     let db = engine.db.clone();
     tokio::spawn(async move {
@@ -169,7 +212,9 @@ fn spawn_relay_maintenance(client: Client, keys: Keys, engine: Engine<HttpFiber>
                 warn!(%error, "action subscription failed; will retry");
             }
             if !up.is_empty() && !up.is_subset(&published_to) {
-                match publish_presence(&client, &keys, &db, solver.as_deref()).await {
+                let rates = cached_rates(&rates);
+                match publish_presence(&client, &keys, &db, solver.as_deref(), rates.as_ref()).await
+                {
                     Ok(None) => published_to.extend(up.clone()),
                     Ok(Some(urls)) => published_to.extend(urls),
                     Err(error) => {
@@ -206,6 +251,7 @@ async fn publish_presence(
     keys: &Keys,
     db: &Db,
     solver: Option<&str>,
+    rates: Option<&CkbRates>,
 ) -> Result<Option<BTreeSet<String>>> {
     let mut accepted = None;
     let mut sent = false;
@@ -251,6 +297,16 @@ async fn publish_presence(
         let urls = accepted_relays(client, &event).await?;
         accepted = Some(relays_with_everything(accepted, urls));
         sent = true;
+    }
+    if let Some(rates) = rates {
+        match ckb_rates_event(keys, rates) {
+            Ok(event) => {
+                let urls = accepted_relays(client, &event).await?;
+                accepted = Some(relays_with_everything(accepted, urls));
+                sent = true;
+            }
+            Err(error) => warn!(%error, "ckb rates event failed"),
+        }
     }
     if !sent {
         return Ok(None);

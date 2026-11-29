@@ -2,7 +2,7 @@ use crate::engine::{Engine, cant_do};
 use crate::fiber::FiberRpc;
 use crate::types::{Outbound, Trade};
 use crate::{Envelope, Phase, Side, TakePayload, apply_take, unix_now};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use uuid::Uuid;
 
 pub(crate) async fn on_take<F: FiberRpc + 'static>(

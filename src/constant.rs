@@ -93,7 +93,15 @@ pub const KIND_FIBER_NODE: u16 = 31421;
 /// Public addressable trade outcome. The `d` tag is the trade id. Not a NIP.
 pub const KIND_TRADE_RECORD: u16 = 31422;
 
+/// Public addressable CKB/fiat rates. The `d` tag is [CKB_RATES_TAG]. Not a NIP.
+pub const KIND_CKB_RATES: u16 = 31423;
+
 pub const FIBER_NODE_TAG: &str = "fiber-node";
+
+pub const CKB_RATES_TAG: &str = "ckb-rates";
+
+/// How often the daemon asks CoinGecko for a fresh CKB rate map.
+pub const CKB_RATE_POLL_SECS: u64 = 300;
 
 pub const NEW_ORDER: &str = "new-order";
 pub const TAKE: &str = "take";

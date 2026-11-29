@@ -141,8 +141,7 @@ fn save_disclosure<F>(
 
 fn disclosure_includes(json: &str, nostr: &str) -> bool {
     let rows: Vec<Disclosure> = serde_json::from_str(json).unwrap_or_default();
-    rows.iter()
-        .any(|row| row.from.eq_ignore_ascii_case(nostr))
+    rows.iter().any(|row| row.from.eq_ignore_ascii_case(nostr))
 }
 
 fn solver_notice<F>(engine: &Engine<F>, trade_id: &str) -> Result<Vec<Outbound>> {
