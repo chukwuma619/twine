@@ -5,6 +5,7 @@ pub mod engine;
 pub mod env;
 pub mod fiber;
 pub mod nostr;
+pub mod price;
 pub mod state;
 pub mod types;
 pub mod util;

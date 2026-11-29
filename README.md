@@ -157,6 +157,7 @@ Worth doing once people are actually trading. The hold stays one buyer-minted ha
 | `31420` | Public addressable sell order. `d` tag is the order id. |
 | `31421` | Public Fiber node announcement. `d` tag is `fiber-node`. |
 | `31422` | Public trade outcome (`fiat-owed`, `buyer-unpaid`, `unresolved`). `d` tag is the trade id. |
+| `31423` | Public CKB/fiat rates. `d` tag is `ckb-rates`. |
 
 Chat between traders is also NIP-44 encrypted end-to-end. The daemon is not a party to that conversation unless a dispute seals a transcript to the solver.
 
@@ -185,6 +186,7 @@ Export these before `cargo run`. On a VPS, systemd loads the same variables. See
 | `FIBER_NETWORK` | no | `testnet` (default), `mainnet`, or `dev` (local e2e). Selects invoice currency `Fibt`, `Fibb`, or `Fibd`. |
 | `TWINE_SOLVER` | no | Nostr pubkey allowed to send `resolve`, hex or `npub`. Stored as lowercase hex. Empty means disputes are refused. |
 | `TWINE_DB` | no | SQLite path. Default `./twine.db`. |
+| `TWINE_COINGECKO_API_KEY` | no | Demo key sent as `x-cg-demo-api-key`. Empty uses the keyless API, which shares an IP rate limit. |
 | `RUST_LOG` | no | Tracing filter. Default `info`. |
 
 `twine-push` is a separate crate. It is not started by `cargo run` in the repo root.
