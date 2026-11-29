@@ -1,6 +1,6 @@
 # Deploy
 
-A Twine host runs two processes on one machine: a Fiber node (`nervos/fiber:0.10.0`) and `twine-daemon`. Traders reach the daemon through Nostr. They open a Fiber channel to port **8230**. Fiber's JSON-RPC stays on `127.0.0.1:8229`. Ports `8227` and `8228` stay free for Fiber Studio. The phone doorbell is the separate `twine-push` repository.
+A Twine host runs two processes on one machine: a Fiber node (`nervos/fiber:0.10.0`) and `twine-daemon`. Traders reach the daemon through Nostr. They open a Fiber channel to port **8230**. Fiber's JSON-RPC stays on `127.0.0.1:8229`. Ports `8227` and `8228` stay free for Fiber Studio.
 
 systemd passes the daemon its environment from `/opt/twine/.env`. Variable meanings are in the [README](README.md#configuration).
 

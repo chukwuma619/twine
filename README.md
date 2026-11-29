@@ -8,9 +8,9 @@ This repository is the coordinator:
 | --- | --- |
 | `twine-daemon` | Rust trade engine. Talks to traders over Nostr and to one Fiber node over JSON-RPC. |
 | `docker/` | Fiber (`fnn` 0.10.0) image used by the operator hub. |
-| `DEPLOY.md` | VPS install for Fiber and the daemon. Push install is in [`twine-push`](../twine-push/DEPLOY.md). |
+| `DEPLOY.md` | VPS install for Fiber and the daemon. |
 
-Related projects: [`twine-push`](../twine-push) (content-free FCM doorbell, its own tree beside this repo), the [Flutter client](https://github.com/chukwuma619/twine_app), and the early [twine-web](https://github.com/chukwuma619/twine-web) download site. 
+Related repos: [twine-push](https://github.com/chukwuma619/twine-push) (content-free FCM doorbell), the [Flutter client](https://github.com/chukwuma619/twine_app), and the early [twine-web](https://github.com/chukwuma619/twine-web) download site. 
 
 ## Why Twine
 
@@ -188,18 +188,6 @@ Export these before `cargo run`. On a VPS, systemd loads the same variables. See
 | `TWINE_COINGECKO_API_KEY` | no | Demo key sent as `x-cg-demo-api-key`. Empty uses the keyless API, which shares an IP rate limit. |
 | `RUST_LOG` | no | Tracing filter. Default `info`. |
 
-`twine-push` is a separate project beside this repo. Run it from that directory. Install is in its [DEPLOY.md](../twine-push/DEPLOY.md). Its variables:
-
-| Variable | Required | Meaning |
-| --- | --- | --- |
-| `TWINE_RELAYS` | no | Same relay list as the daemon. Default `wss://relay.backr.site`. |
-| `TWINE_PUSH_LISTEN` | no | HTTP bind. Default `0.0.0.0:8787`. |
-| `TWINE_PUSH_PUBLIC_URL` | no | Public base URL for NIP-98 auth (for example `https://push.backr.site`). Required behind a reverse proxy. |
-| `TWINE_PUSH_TOKENS` | no | JSON file of device tokens. Default `./twine-push-tokens.json`. |
-| `FCM_SERVICE_ACCOUNT` | no | Firebase service-account JSON path, or the JSON itself. Without it, doorbells are logged only. |
-| `GOOGLE_APPLICATION_CREDENTIALS` | no | Fallback path if `FCM_SERVICE_ACCOUNT` is unset. |
-| `RUST_LOG` | no | Tracing filter. Default `info`. |
-
 ## Fiber channels
 
 The daemon pays the buyer's invoice. It does not open, fund, or rebalance a channel. Before fiat, it checks the route with Fiber `send_payment` `dry_run: true` (the call builds a path, stores no session, and sends no onion). A wallet that cannot receive gets its own inbound, then sends the same invoice again. Kind `31421` publishes this node's pubkey and listen addresses. Kind `31422` publishes a `fiat-owed` trade record when the CKB returns after the fiat had arrived, a `buyer-unpaid` record when the solver finds the buyer did not pay, and an `unresolved` record when the solver window ends with no decision.
@@ -218,13 +206,6 @@ make e2e        # start nodes, then cargo test -- --ignored
 make e2e-down   # stop nodes
 ```
 
-Push doorbell, from the sibling [`twine-push`](../twine-push) directory:
-
-```bash
-cd ../twine-push
-cargo run --release
-```
-
 ## Layout
 
 | Path | What it is |
@@ -233,4 +214,4 @@ cargo run --release
 | `tests/e2e/` | Multi-`fnn` e2e harness wrapping a Fiber v0.10.0 checkout. |
 | `docker/` | Fiber node image. |
 | `config/` | Fiber config templates used with the image. |
-| `DEPLOY.md` | VPS install for the daemon and Fiber. Push install is in the sibling `twine-push` project. |
+| `DEPLOY.md` | VPS install for the daemon and Fiber. |
