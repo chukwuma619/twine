@@ -13,7 +13,7 @@ use twine_daemon::nostr::{
     publish_ckb_rates, publish_outbounds, relays_with_everything, wake_disconnected,
 };
 use twine_daemon::price::{CkbPriceFeed, CkbRates};
-use twine_daemon::{CKB_RATE_POLL_SECS, Config, Phase, SOLVER_WINDOW_SECS};
+use twine_daemon::{CKB_RATE_POLL_SECS, Config, Phase};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -25,15 +25,8 @@ async fn main() -> Result<()> {
         .init();
 
     let config = Config::from_env()?;
-    if config.solver.is_none() {
-        warn!(
-            "TWINE_SOLVER is unset. Disputes are refused, and the node announcement has no solver decision time"
-        );
-    } else {
-        info!(
-            solver_window_secs = SOLVER_WINDOW_SECS,
-            "solver decision time"
-        );
+    if config.admin.is_none() {
+        warn!("TWINE_ADMIN is unset. Nobody can appoint a solver, so disputes are refused");
     }
     let keys = Keys::parse(&config.nostr_secret)?;
     let npub = keys.public_key().to_bech32()?;
@@ -51,7 +44,8 @@ async fn main() -> Result<()> {
         &config.rpc_token,
     )?);
     pin_fiber_node(&db, fiber.as_ref()).await?;
-    let engine = Engine::new(db, fiber, config.solver.clone());
+    let mut engine = Engine::new(db, fiber);
+    engine.set_operator(config.admin.clone(), Some(keys.public_key().to_hex()));
     engine.arm_watchtower().await?;
     let client = connect(&keys, &config.relays).await?;
 
@@ -185,7 +179,6 @@ fn spawn_relay_maintenance(
     engine: Engine<HttpFiber>,
     rates: Arc<Mutex<Option<CkbRates>>>,
 ) {
-    let solver = engine.solver_pubkey().map(str::to_string);
     let db = engine.db.clone();
     tokio::spawn(async move {
         let mut published_to = BTreeSet::new();
@@ -212,13 +205,21 @@ fn spawn_relay_maintenance(
             }
             if !up.is_empty() && !up.is_subset(&published_to) {
                 let rates = cached_rates(&rates);
-                match publish_presence(&client, &keys, &db, solver.as_deref(), rates.as_ref()).await
-                {
-                    Ok(None) => published_to.extend(up.clone()),
-                    Ok(Some(urls)) => published_to.extend(urls),
+                let solvers = match engine.published_solvers() {
+                    Ok(solvers) => Some(solvers),
                     Err(error) => {
-                        warn!(%error, "republish after connect failed; will retry");
-                        published_to.clear();
+                        warn!(%error, "solver list failed; will retry");
+                        None
+                    }
+                };
+                if let Some(solvers) = solvers {
+                    match publish_presence(&client, &keys, &db, &solvers, rates.as_ref()).await {
+                        Ok(None) => published_to.extend(up.clone()),
+                        Ok(Some(urls)) => published_to.extend(urls),
+                        Err(error) => {
+                            warn!(%error, "republish after connect failed; will retry");
+                            published_to.clear();
+                        }
                     }
                 }
             }
@@ -249,7 +250,7 @@ async fn publish_presence(
     client: &Client,
     keys: &Keys,
     db: &Db,
-    solver: Option<&str>,
+    solvers: &[twine_daemon::PublishedSolver],
     rates: Option<&CkbRates>,
 ) -> Result<Option<BTreeSet<String>>> {
     let mut accepted = None;
@@ -265,7 +266,7 @@ async fn publish_presence(
             } else {
                 info!(pubkey = %pubkey, addresses = ?addresses, "fiber node for the app");
             }
-            let event = fiber_node_event(keys, &pubkey, solver, &addresses)?;
+            let event = fiber_node_event(keys, &pubkey, solvers, &addresses)?;
             let urls = accepted_relays(client, &event).await?;
             accepted = Some(relays_with_everything(accepted, urls));
             sent = true;

@@ -24,6 +24,7 @@ pub(crate) fn on_my_trades<F: FiberRpc + 'static>(
             &order.fiat_currency,
             hold_secs,
             &order.payment_method,
+            engine.db.assigned_solver(&trade.id)?,
         ));
     }
     Ok(vec![Outbound::Reply {

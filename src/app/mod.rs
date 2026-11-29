@@ -8,4 +8,6 @@ pub(crate) mod new_order;
 pub(crate) mod payout_invoice;
 pub(crate) mod release;
 pub(crate) mod resolve;
+pub(crate) mod solver_admin;
 pub(crate) mod take;
+pub(crate) mod take_dispute;

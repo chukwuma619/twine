@@ -6,12 +6,13 @@ use anyhow::{Context, Result, bail};
 use nostr_sdk::prelude::PublicKey;
 use std::path::PathBuf;
 
-fn canonical_solver(value: &str) -> Result<Option<String>> {
+fn canonical_pubkey(value: &str, name: &str) -> Result<Option<String>> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let key = PublicKey::parse(trimmed).context("TWINE_SOLVER must be a hex pubkey or npub")?;
+    let key = PublicKey::parse(trimmed)
+        .with_context(|| format!("{name} must be a hex pubkey or npub"))?;
     Ok(Some(key.to_hex()))
 }
 
@@ -24,7 +25,7 @@ pub struct Config {
     pub rpc_url: String,
     pub rpc_token: String,
     pub db_path: PathBuf,
-    pub solver: Option<String>,
+    pub admin: Option<String>,
 }
 
 impl Config {
@@ -55,8 +56,8 @@ impl Config {
         let network = std::env::var("FIBER_NETWORK").unwrap_or_else(|_| "testnet".to_string());
         let currency = invoice_currency(network.trim())?.to_string();
         let network = network.trim().to_string();
-        let solver = match std::env::var("TWINE_SOLVER") {
-            Ok(value) => canonical_solver(&value)?,
+        let admin = match std::env::var("TWINE_ADMIN") {
+            Ok(value) => canonical_pubkey(&value, "TWINE_ADMIN")?,
             Err(_) => None,
         };
         Ok(Self {
@@ -67,7 +68,7 @@ impl Config {
             rpc_url,
             rpc_token,
             db_path,
-            solver,
+            admin,
         })
     }
 }
@@ -83,7 +84,7 @@ pub fn invoice_currency(network: &str) -> Result<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_solver, invoice_currency};
+    use super::{canonical_pubkey, invoice_currency};
     use nostr_sdk::prelude::{Keys, ToBech32};
 
     #[test]
@@ -95,19 +96,21 @@ mod tests {
     }
 
     #[test]
-    fn solver_pubkey_is_canonical_hex() {
+    fn admin_pubkey_is_canonical_hex() {
         let keys = Keys::generate();
         let hex = keys.public_key().to_hex();
         let npub = keys.public_key().to_bech32().unwrap();
         assert_eq!(
-            canonical_solver(&hex.to_uppercase()).unwrap().as_deref(),
+            canonical_pubkey(&hex.to_uppercase(), "TWINE_ADMIN")
+                .unwrap()
+                .as_deref(),
             Some(hex.as_str())
         );
         assert_eq!(
-            canonical_solver(&npub).unwrap().as_deref(),
+            canonical_pubkey(&npub, "TWINE_ADMIN").unwrap().as_deref(),
             Some(hex.as_str())
         );
-        assert!(canonical_solver("  ").unwrap().is_none());
-        assert!(canonical_solver("not-a-key").is_err());
+        assert!(canonical_pubkey("  ", "TWINE_ADMIN").unwrap().is_none());
+        assert!(canonical_pubkey("not-a-key", "TWINE_ADMIN").is_err());
     }
 }

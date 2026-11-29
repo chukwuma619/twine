@@ -40,7 +40,8 @@ struct PollHub {
 pub struct Engine<F> {
     pub db: Arc<Db>,
     pub(crate) fiber: Arc<F>,
-    pub(crate) solver: Option<String>,
+    pub(crate) admin: Option<String>,
+    pub(crate) daemon_pubkey: Option<String>,
     polls: Arc<Mutex<Option<PollHub>>>,
 }
 
@@ -49,7 +50,8 @@ impl<F> Clone for Engine<F> {
         Self {
             db: self.db.clone(),
             fiber: self.fiber.clone(),
-            solver: self.solver.clone(),
+            admin: self.admin.clone(),
+            daemon_pubkey: self.daemon_pubkey.clone(),
             polls: self.polls.clone(),
         }
     }
@@ -57,44 +59,64 @@ impl<F> Clone for Engine<F> {
 
 impl<F: FiberRpc + 'static> Engine<F> {
     pub(crate) fn solver_is(&self, sender: &str) -> bool {
-        self.solver
+        self.db.solver_permission(sender).ok().flatten().is_some()
+    }
+
+    pub(crate) fn has_solver(&self) -> bool {
+        self.db
+            .list_solvers()
+            .ok()
+            .is_some_and(|solvers| !solvers.is_empty())
+    }
+
+    pub(crate) fn daemon_is(&self, pubkey: &str) -> bool {
+        self.daemon_pubkey
             .as_deref()
-            .is_some_and(|solver| solver.eq_ignore_ascii_case(sender.trim()))
+            .is_some_and(|daemon| crate::same_nostr(daemon, pubkey))
     }
 
-    pub fn solver_pubkey(&self) -> Option<&str> {
-        self.solver.as_deref()
+    pub fn published_solvers(&self) -> Result<Vec<crate::PublishedSolver>> {
+        self.db.list_solvers()
     }
 
-    pub fn new(db: Arc<Db>, fiber: Arc<F>, solver: Option<String>) -> Self {
+    pub(crate) fn fiber_announcement(&self) -> Result<Option<Outbound>> {
+        let Some(pubkey) = self.db.fiber_pubkey()? else {
+            return Ok(None);
+        };
+        Ok(Some(Outbound::FiberNode(crate::FiberNodeAnnouncement {
+            pubkey,
+            solvers: self.db.list_solvers()?,
+            addresses: self.db.fiber_addresses()?,
+        })))
+    }
+
+    /// The daemon key cannot be a solver.
+    pub fn set_operator(&mut self, admin: Option<String>, daemon_pubkey: Option<String>) {
+        self.admin = admin;
+        self.daemon_pubkey = daemon_pubkey;
+    }
+
+    pub fn new(db: Arc<Db>, fiber: Arc<F>) -> Self {
         Self {
             db,
             fiber,
-            solver,
+            admin: None,
+            daemon_pubkey: None,
             polls: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Solver notices still waiting on a relay.
+    /// Solver notices still waiting on a relay. Each one goes to the solver who took the case.
     pub fn pending_evidence_outbounds(&self) -> Result<Vec<Outbound>> {
-        let Some(solver) = self.solver.as_deref() else {
-            return Ok(Vec::new());
-        };
-        crate::app::dispute::pending_evidence_outbounds(&self.db, solver)
+        crate::app::dispute::pending_evidence_outbounds(&self.db)
     }
 
     /// The solver notice in `outbound` reached a relay. Later passes leave it alone.
     pub fn note_evidence_delivered(&self, outbound: &[Outbound]) -> Result<()> {
-        let Some(solver) = self.solver.as_deref() else {
-            return Ok(());
-        };
         for item in outbound {
             let Outbound::Reply { to, envelope } = item else {
                 continue;
             };
-            if to != solver {
-                continue;
-            }
             let shared = envelope
                 .payload
                 .as_ref()
@@ -105,6 +127,12 @@ impl<F: FiberRpc + 'static> Engine<F> {
             let Some(trade_id) = envelope.trade_id.as_deref() else {
                 continue;
             };
+            let Some(solver) = self.db.assigned_solver(trade_id)? else {
+                continue;
+            };
+            if !crate::same_nostr(to, &solver) {
+                continue;
+            }
             self.db.clear_evidence_pending(trade_id)?;
         }
         Ok(())
@@ -231,6 +259,18 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 crate::app::resolve::on_resolve(self, sender, envelope).await
             }
             Some(ClientAction::MyTrades) => crate::app::my_trades::on_my_trades(self, sender),
+            Some(ClientAction::AddSolver) => {
+                crate::app::solver_admin::on_add_solver(self, sender, envelope)
+            }
+            Some(ClientAction::RemoveSolver) => {
+                crate::app::solver_admin::on_remove_solver(self, sender, envelope)
+            }
+            Some(ClientAction::SetSolver) => {
+                crate::app::solver_admin::on_set_solver(self, sender, envelope)
+            }
+            Some(ClientAction::TakeDispute) => {
+                crate::app::take_dispute::on_take_dispute(self, sender, envelope)
+            }
             None => Ok(vec![cant_do(
                 sender,
                 envelope.trade_id.clone(),
@@ -1713,10 +1753,22 @@ impl<F: FiberRpc + 'static> Engine<F> {
     }
 
     pub(crate) fn trade_actor(&self, trade: &Trade, sender: &str) -> Actor {
+        let assigned = self.db.assigned_solver(&trade.id).ok().flatten();
+        let live =
+            assigned.filter(|pubkey| self.db.solver_permission(pubkey).ok().flatten().is_some());
+        let solver = match live {
+            Some(assigned) => Some(assigned),
+            None if self.db.solver_permission(sender).ok().flatten()
+                == Some(crate::SolverPermission::ReadWrite) =>
+            {
+                Some(sender.to_string())
+            }
+            None => None,
+        };
         trade_actor(
             &trade.seller_nostr,
             &trade.buyer_nostr,
-            self.solver.as_deref(),
+            solver.as_deref(),
             sender,
         )
     }
@@ -2300,8 +2352,196 @@ mod tests {
             outcome: None,
         })
         .unwrap();
-        let engine = Engine::new(db, fiber.clone(), Some("solver".into()));
+        db.insert_solver("solver", crate::SolverPermission::ReadWrite)
+            .unwrap();
+        let engine = Engine::new(db, fiber.clone());
         (engine, fiber)
+    }
+
+    async fn take_dispute(engine: &Engine<FakeFiber>) -> Vec<Outbound> {
+        engine
+            .handle(
+                "solver",
+                Envelope::new(crate::TAKE_DISPUTE).with_trade("trade"),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn admin_appoints_solvers_and_a_read_solver_cannot_close() {
+        use nostr_sdk::prelude::{Keys, ToBech32};
+
+        let (mut engine, _) = fake_engine("Received");
+        let admin = Keys::generate();
+        let daemon = Keys::generate();
+        let writer = Keys::generate();
+        let reader = Keys::generate();
+        engine.set_operator(
+            Some(admin.public_key().to_hex()),
+            Some(daemon.public_key().to_hex()),
+        );
+        let stranger = engine
+            .handle(
+                "buyer",
+                Envelope::new(crate::ADD_SOLVER)
+                    .with_payload(crate::SolverAdminPayload {
+                        solver: writer.public_key().to_bech32().unwrap(),
+                        permission: Some("read".into()),
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(cant_do_reason(&stranger).contains("only the admin"));
+
+        let daemon_solver = engine
+            .handle(
+                &admin.public_key().to_hex(),
+                Envelope::new(crate::ADD_SOLVER)
+                    .with_payload(crate::SolverAdminPayload {
+                        solver: daemon.public_key().to_hex(),
+                        permission: None,
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(cant_do_reason(&daemon_solver).contains("daemon key"));
+
+        engine
+            .handle(
+                &admin.public_key().to_hex(),
+                Envelope::new(crate::ADD_SOLVER)
+                    .with_payload(crate::SolverAdminPayload {
+                        solver: reader.public_key().to_bech32().unwrap(),
+                        permission: Some("read".into()),
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        engine
+            .handle(
+                &admin.public_key().to_hex(),
+                Envelope::new(crate::ADD_SOLVER)
+                    .with_payload(crate::SolverAdminPayload {
+                        solver: writer.public_key().to_hex(),
+                        permission: None,
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let duplicate = engine
+            .handle(
+                &admin.public_key().to_hex(),
+                Envelope::new(crate::ADD_SOLVER)
+                    .with_payload(crate::SolverAdminPayload {
+                        solver: writer.public_key().to_hex(),
+                        permission: None,
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(cant_do_reason(&duplicate).contains("already"));
+
+        engine.on_hold_status("trade").await.unwrap();
+        engine
+            .handle("buyer", Envelope::new(DISPUTE).with_trade("trade"))
+            .await
+            .unwrap();
+        engine
+            .handle(
+                &reader.public_key().to_hex(),
+                Envelope::new(crate::TAKE_DISPUTE).with_trade("trade"),
+            )
+            .await
+            .unwrap();
+        let refused = engine
+            .handle(
+                &reader.public_key().to_hex(),
+                Envelope::new(RESOLVE)
+                    .with_trade("trade")
+                    .with_payload(ResolvePayload {
+                        winner: "seller".into(),
+                        invoice: None,
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(cant_do_reason(&refused).contains("read solver"));
+
+        let moved = engine
+            .handle(
+                &writer.public_key().to_hex(),
+                Envelope::new(crate::TAKE_DISPUTE).with_trade("trade"),
+            )
+            .await
+            .unwrap();
+        assert!(moved.iter().any(|item| match item {
+            Outbound::Reply { to, envelope } => {
+                to == &reader.public_key().to_hex() && envelope.action == DISPUTED
+            }
+            _ => false,
+        }));
+        let blocked = engine
+            .handle(
+                "solver",
+                Envelope::new(crate::TAKE_DISPUTE).with_trade("trade"),
+            )
+            .await
+            .unwrap();
+        assert!(cant_do_reason(&blocked).contains("already"));
+
+        engine
+            .db
+            .insert_solver("buyer", crate::SolverPermission::ReadWrite)
+            .unwrap();
+        let party = engine
+            .handle(
+                "buyer",
+                Envelope::new(crate::TAKE_DISPUTE).with_trade("trade"),
+            )
+            .await
+            .unwrap();
+        assert!(cant_do_reason(&party).contains("party"));
+
+        let removed = engine
+            .handle(
+                &admin.public_key().to_hex(),
+                Envelope::new(crate::REMOVE_SOLVER)
+                    .with_payload(crate::SolverAdminPayload {
+                        solver: writer.public_key().to_hex(),
+                        permission: None,
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(removed.iter().any(|item| match item {
+            Outbound::Reply { to, envelope } => {
+                to == "buyer"
+                    && envelope.action == DISPUTED
+                    && envelope
+                        .decode_payload::<crate::DisputedPayload>()
+                        .ok()
+                        .is_some_and(|payload| payload.solver.is_none())
+            }
+            _ => false,
+        }));
+        assert!(engine.db.assigned_solver("trade").unwrap().is_none());
+        engine
+            .handle(
+                &reader.public_key().to_hex(),
+                Envelope::new(crate::TAKE_DISPUTE).with_trade("trade"),
+            )
+            .await
+            .unwrap();
+        let assigned = engine.db.assigned_solver("trade").unwrap().unwrap();
+        assert!(crate::same_nostr(&assigned, &reader.public_key().to_hex()));
     }
 
     #[tokio::test]
@@ -2759,6 +2999,11 @@ mod tests {
                 .fiat_acknowledged
         );
         engine
+            .handle("buyer", Envelope::new(DISPUTE).with_trade("trade"))
+            .await
+            .unwrap();
+        take_dispute(&engine).await;
+        engine
             .handle(
                 "buyer",
                 Envelope::new(DISPUTE)
@@ -2892,16 +3137,7 @@ mod tests {
         engine.on_hold_status("trade").await.unwrap();
         assert!(engine.db.get_trade("trade").unwrap().unwrap().fiat_opened);
         engine
-            .handle(
-                "buyer",
-                Envelope::new(DISPUTE)
-                    .with_trade("trade")
-                    .with_payload(DisputePayload {
-                        invoice: None,
-                        solver_evidence: vec![sample_solver_evidence()],
-                    })
-                    .unwrap(),
-            )
+            .handle("buyer", Envelope::new(DISPUTE).with_trade("trade"))
             .await
             .unwrap();
         let sent = engine
@@ -2943,16 +3179,7 @@ mod tests {
         assert_eq!(trade.state, Phase::AwaitingRoute.as_str());
         assert!(!trade.fiat_opened);
         engine
-            .handle(
-                "buyer",
-                Envelope::new(DISPUTE)
-                    .with_trade("trade")
-                    .with_payload(DisputePayload {
-                        invoice: None,
-                        solver_evidence: vec![sample_solver_evidence()],
-                    })
-                    .unwrap(),
-            )
+            .handle("buyer", Envelope::new(DISPUTE).with_trade("trade"))
             .await
             .unwrap();
         let refused = engine
@@ -3021,6 +3248,37 @@ mod tests {
     async fn solver_seller_win_refunds_and_buyer_win_needs_invoice() {
         let (engine, fiber) = fake_engine("Received");
         engine.on_hold_status("trade").await.unwrap();
+        let opened = engine
+            .handle("buyer", Envelope::new(DISPUTE).with_trade("trade"))
+            .await
+            .unwrap();
+        assert!(replies_contain(&opened, DISPUTED));
+        let waiting = opened.iter().find_map(|item| match item {
+            Outbound::Reply { to, envelope } if to == "buyer" && envelope.action == DISPUTED => {
+                envelope.payload.clone()
+            }
+            _ => None,
+        });
+        assert!(
+            waiting
+                .as_ref()
+                .and_then(|payload| payload.get("solver"))
+                .is_some_and(serde_json::Value::is_null)
+        );
+        let taken = take_dispute(&engine).await;
+        let buyer_payload = taken.iter().find_map(|item| match item {
+            Outbound::Reply { to, envelope } if to == "buyer" && envelope.action == DISPUTED => {
+                envelope.payload.clone()
+            }
+            _ => None,
+        });
+        assert_eq!(
+            buyer_payload
+                .as_ref()
+                .and_then(|payload| payload.get("solver"))
+                .and_then(|value| value.as_str()),
+            Some("solver")
+        );
         let disputed = engine
             .handle(
                 "buyer",
@@ -3034,7 +3292,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(replies_contain(&disputed, DISPUTED));
         let evidence = sample_solver_evidence();
         let solver_payload = disputed.iter().find_map(|item| match item {
             Outbound::Reply { to, envelope } if to == "solver" && envelope.action == DISPUTED => {
@@ -3068,20 +3325,6 @@ mod tests {
         engine.note_evidence_delivered(&disputed).unwrap();
         assert!(!engine.db.evidence_is_pending("trade").unwrap());
         assert!(engine.pending_evidence_outbounds().unwrap().is_empty());
-        let buyer_payload = disputed.iter().find_map(|item| match item {
-            Outbound::Reply { to, envelope } if to == "buyer" && envelope.action == DISPUTED => {
-                envelope.payload.clone()
-            }
-            _ => None,
-        });
-        assert_eq!(
-            buyer_payload
-                .as_ref()
-                .and_then(|payload| payload.get("solver"))
-                .and_then(|value| value.as_str()),
-            Some("solver")
-        );
-        assert!(buyer_payload.unwrap().get("disclosures").is_none());
         engine.db.set_payout("trade", "", None).unwrap();
         let missing = engine
             .handle(
@@ -3450,6 +3693,7 @@ mod tests {
             )
             .await
             .unwrap();
+        take_dispute(&engine).await;
         let refused = engine
             .handle(
                 "solver",
@@ -3531,6 +3775,11 @@ mod tests {
         let (engine, _) = fake_engine("Received");
         engine.on_hold_status("trade").await.unwrap();
         engine
+            .handle("seller", Envelope::new(DISPUTE).with_trade("trade"))
+            .await
+            .unwrap();
+        take_dispute(&engine).await;
+        engine
             .handle(
                 "seller",
                 Envelope::new(DISPUTE)
@@ -3583,6 +3832,11 @@ mod tests {
             )
             .await
             .unwrap();
+        engine
+            .handle("buyer", Envelope::new(DISPUTE).with_trade("trade"))
+            .await
+            .unwrap();
+        take_dispute(&engine).await;
         engine
             .handle(
                 "buyer",
@@ -4185,7 +4439,7 @@ mod tests {
     #[tokio::test]
     async fn the_buyer_buys_the_sellers_offer() {
         let fiber = Arc::new(FakeFiber::new("Open", 100_000_000));
-        let engine = Engine::new(Arc::new(Db::open_in_memory().unwrap()), fiber.clone(), None);
+        let engine = Engine::new(Arc::new(Db::open_in_memory().unwrap()), fiber.clone());
         let posted = engine
             .handle(
                 "seller",
@@ -4650,7 +4904,7 @@ mod tests {
     #[tokio::test]
     async fn a_buy_post_cannot_be_created_or_taken() {
         let fiber = Arc::new(FakeFiber::new("Open", 0));
-        let engine = Engine::new(Arc::new(Db::open_in_memory().unwrap()), fiber, None);
+        let engine = Engine::new(Arc::new(Db::open_in_memory().unwrap()), fiber);
         let rejected = engine
             .handle(
                 "buyer",
@@ -4709,7 +4963,7 @@ mod tests {
     #[tokio::test]
     async fn a_post_must_be_sell() {
         let fiber = Arc::new(FakeFiber::new("Open", 0));
-        let engine = Engine::new(Arc::new(Db::open_in_memory().unwrap()), fiber, None);
+        let engine = Engine::new(Arc::new(Db::open_in_memory().unwrap()), fiber);
         let rejected = engine
             .handle(
                 "maker",
@@ -4733,7 +4987,7 @@ mod tests {
     #[tokio::test]
     async fn a_post_needs_a_payment_method() {
         let fiber = Arc::new(FakeFiber::new("Open", 0));
-        let engine = Engine::new(Arc::new(Db::open_in_memory().unwrap()), fiber, None);
+        let engine = Engine::new(Arc::new(Db::open_in_memory().unwrap()), fiber);
         let rejected = engine
             .handle(
                 "maker",
@@ -4758,7 +5012,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_poster_can_cancel_an_open_post() {
         let fiber = Arc::new(FakeFiber::new("Open", 0));
-        let engine = Engine::new(Arc::new(Db::open_in_memory().unwrap()), fiber, None);
+        let engine = Engine::new(Arc::new(Db::open_in_memory().unwrap()), fiber);
         let posted = engine
             .handle(
                 "buyer",
@@ -4807,7 +5061,7 @@ mod tests {
         assert!(replies_contain(&canceled, CANCELED));
         let published = canceled.iter().find_map(|item| match item {
             Outbound::PublicOrder(order) => Some(order),
-            Outbound::Reply { .. } | Outbound::TradeRecord(_) => None,
+            Outbound::Reply { .. } | Outbound::TradeRecord(_) | Outbound::FiberNode(_) => None,
         });
         assert_eq!(published.unwrap().status, "canceled");
         let reply = canceled.iter().find_map(|item| match item {
@@ -4821,7 +5075,7 @@ mod tests {
     fn reply_to(out: &[Outbound], to: &str, action: &str) -> bool {
         out.iter().any(|item| match item {
             Outbound::Reply { to: dest, envelope } => dest == to && envelope.action == action,
-            Outbound::PublicOrder(_) | Outbound::TradeRecord(_) => false,
+            Outbound::PublicOrder(_) | Outbound::TradeRecord(_) | Outbound::FiberNode(_) => false,
         })
     }
 

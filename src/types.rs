@@ -1,6 +1,7 @@
 use crate::constant::{
-    CANCEL, DISPUTE, FIAT_SENT, INVOICE_EXPIRY_SECS, MY_TRADES, NEW_ORDER, PAYOUT_INVOICE, RELEASE,
-    RELEASE_GRACE_SECS, RESOLVE, TAKE,
+    ADD_SOLVER, CANCEL, DISPUTE, FIAT_SENT, INVOICE_EXPIRY_SECS, MY_TRADES, NEW_ORDER,
+    PAYOUT_INVOICE, RELEASE, RELEASE_GRACE_SECS, REMOVE_SOLVER, RESOLVE, SET_SOLVER, TAKE,
+    TAKE_DISPUTE,
 };
 use crate::util::{fiat_deadline_secs, payout_deadline_secs, shannons_to_ckb_string};
 use anyhow::{Result, anyhow};
@@ -206,6 +207,10 @@ pub enum ClientAction {
     Dispute,
     Resolve,
     MyTrades,
+    AddSolver,
+    RemoveSolver,
+    SetSolver,
+    TakeDispute,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +252,10 @@ impl Envelope {
             DISPUTE => Some(ClientAction::Dispute),
             RESOLVE => Some(ClientAction::Resolve),
             MY_TRADES => Some(ClientAction::MyTrades),
+            ADD_SOLVER => Some(ClientAction::AddSolver),
+            REMOVE_SOLVER => Some(ClientAction::RemoveSolver),
+            SET_SOLVER => Some(ClientAction::SetSolver),
+            TAKE_DISPUTE => Some(ClientAction::TakeDispute),
             _ => None,
         }
     }
@@ -313,6 +322,51 @@ pub struct DisputePayload {
     pub solver_evidence: Vec<String>,
 }
 
+/// Admin appointment. `permission` defaults to read-write on `add-solver`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolverAdminPayload {
+    pub solver: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SolverPermission {
+    Read,
+    ReadWrite,
+}
+
+impl SolverPermission {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            crate::SOLVER_READ => Some(Self::Read),
+            crate::SOLVER_READ_WRITE => Some(Self::ReadWrite),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => crate::SOLVER_READ,
+            Self::ReadWrite => crate::SOLVER_READ_WRITE,
+        }
+    }
+}
+
+/// One appointed solver on the kind `31421` announcement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedSolver {
+    pub pubkey: String,
+    pub permission: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiberNodeAnnouncement {
+    pub pubkey: String,
+    pub solvers: Vec<PublishedSolver>,
+    pub addresses: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvePayload {
     pub winner: String,
@@ -356,6 +410,7 @@ pub enum Outbound {
     Reply { to: String, envelope: Envelope },
     PublicOrder(PublicOrder),
     TradeRecord(TradeRecord),
+    FiberNode(FiberNodeAnnouncement),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,7 +524,8 @@ impl WaitingFiatPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisputedPayload {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `null` means no solver holds the case. The field is always sent.
+    #[serde(default)]
     pub solver: Option<String>,
 }
 
@@ -501,6 +557,9 @@ pub struct TradeSnapshot {
     /// Method label from the post. Public, so a reload can show it before fiat opens.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub payment_method: String,
+    /// Solver who holds a dispute. `null` when nobody does, including on other phases.
+    #[serde(default)]
+    pub solver: Option<String>,
 }
 
 impl TradeSnapshot {
@@ -509,6 +568,7 @@ impl TradeSnapshot {
         fiat_currency: &str,
         hold_secs: u64,
         payment_method: &str,
+        solver: Option<String>,
     ) -> Self {
         Self {
             trade_id: trade.id.clone(),
@@ -528,6 +588,7 @@ impl TradeSnapshot {
             release_by: trade.release_by(),
             outcome: trade.outcome.clone(),
             payment_method: payment_method.to_string(),
+            solver,
         }
     }
 }

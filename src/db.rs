@@ -169,6 +169,15 @@ impl Db {
             "ALTER TABLE fiber_node ADD COLUMN addresses TEXT NOT NULL DEFAULT '[]'",
             [],
         );
+        let _ = conn.execute("ALTER TABLE trades ADD COLUMN assigned_solver TEXT", []);
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS solvers (
+                pubkey TEXT PRIMARY KEY,
+                permission TEXT NOT NULL
+            );
+            ",
+        )?;
         Ok(())
     }
 
@@ -595,13 +604,14 @@ impl Db {
         Ok(value.flatten())
     }
 
-    pub fn pending_solver_evidence(&self) -> Result<Vec<(String, String)>> {
+    /// Pending seal, and the solver it should be resent to.
+    pub fn pending_solver_evidence(&self) -> Result<Vec<(String, String, Option<String>)>> {
         let conn = self.conn.lock().expect("db");
         let mut stmt = conn.prepare(
-            "SELECT id, solver_evidence FROM trades
+            "SELECT id, solver_evidence, assigned_solver FROM trades
              WHERE evidence_pending = 1 AND solver_evidence IS NOT NULL",
         )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -615,6 +625,158 @@ impl Db {
             )
             .optional()?;
         Ok(pending == Some(1))
+    }
+
+    pub fn list_solvers(&self) -> Result<Vec<crate::PublishedSolver>> {
+        let conn = self.conn.lock().expect("db");
+        let mut stmt = conn.prepare("SELECT pubkey, permission FROM solvers ORDER BY pubkey")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(crate::PublishedSolver {
+                pubkey: row.get(0)?,
+                permission: row.get(1)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn solver_permission(&self, pubkey: &str) -> Result<Option<crate::SolverPermission>> {
+        let conn = self.conn.lock().expect("db");
+        let mut stmt = conn.prepare("SELECT pubkey, permission FROM solvers")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (stored, permission) = row?;
+            if crate::same_nostr(&stored, pubkey) {
+                return Ok(crate::SolverPermission::parse(&permission));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn insert_solver(&self, pubkey: &str, permission: crate::SolverPermission) -> Result<()> {
+        if self.solver_permission(pubkey)?.is_some() {
+            bail!("solver is already appointed");
+        }
+        let conn = self.conn.lock().expect("db");
+        conn.execute(
+            "INSERT INTO solvers (pubkey, permission) VALUES (?1, ?2)",
+            params![pubkey, permission.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_solver_permission(
+        &self,
+        pubkey: &str,
+        permission: crate::SolverPermission,
+    ) -> Result<()> {
+        let Some(stored) = self.solver_pubkey(pubkey)? else {
+            bail!("solver is not appointed");
+        };
+        let conn = self.conn.lock().expect("db");
+        let updated = conn.execute(
+            "UPDATE solvers SET permission = ?1 WHERE pubkey = ?2",
+            params![permission.as_str(), stored],
+        )?;
+        if updated != 1 {
+            bail!("solver is not appointed");
+        }
+        Ok(())
+    }
+
+    pub fn remove_solver(&self, pubkey: &str) -> Result<()> {
+        let Some(stored) = self.solver_pubkey(pubkey)? else {
+            bail!("solver is not appointed");
+        };
+        let conn = self.conn.lock().expect("db");
+        conn.execute("DELETE FROM solvers WHERE pubkey = ?1", params![stored])?;
+        Ok(())
+    }
+
+    pub(crate) fn solver_pubkey(&self, pubkey: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("db");
+        let mut stmt = conn.prepare("SELECT pubkey FROM solvers")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let stored = row?;
+            if crate::same_nostr(&stored, pubkey) {
+                return Ok(Some(stored));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn assigned_solver(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("db");
+        let value = conn
+            .query_row(
+                "SELECT assigned_solver FROM trades WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        Ok(value.flatten())
+    }
+
+    pub fn set_assigned_solver(&self, id: &str, solver: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db");
+        let updated = conn.execute(
+            "UPDATE trades SET assigned_solver = ?1 WHERE id = ?2",
+            params![solver, id],
+        )?;
+        if updated != 1 {
+            bail!("trade {id} not found");
+        }
+        Ok(())
+    }
+
+    pub fn disputes_for_solver(&self, pubkey: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().expect("db");
+        let mut stmt = conn.prepare(
+            "SELECT id, state, assigned_solver FROM trades WHERE assigned_solver IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut held = Vec::new();
+        for row in rows {
+            let (id, state, solver) = row?;
+            if crate::same_nostr(&solver, pubkey) {
+                held.push((id, state));
+            }
+        }
+        Ok(held)
+    }
+
+    /// Drops the assignee and the seal so another solver can take the case.
+    pub fn release_assigned_solver(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db");
+        let updated = conn.execute(
+            "UPDATE trades SET assigned_solver = NULL, solver_evidence = NULL, chat_key_shared = 0, evidence_pending = 0 WHERE id = ?1",
+            params![id],
+        )?;
+        if updated != 1 {
+            bail!("trade {id} not found");
+        }
+        Ok(())
+    }
+
+    /// A new solver needs a fresh seal. The previous ciphertext is dropped.
+    pub fn clear_solver_evidence(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db");
+        let updated = conn.execute(
+            "UPDATE trades SET solver_evidence = NULL, chat_key_shared = 0, evidence_pending = 0 WHERE id = ?1",
+            params![id],
+        )?;
+        if updated != 1 {
+            bail!("trade {id} not found");
+        }
+        Ok(())
     }
 
     pub fn clear_evidence_pending(&self, id: &str) -> Result<()> {
