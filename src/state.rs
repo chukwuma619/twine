@@ -179,10 +179,10 @@ pub fn apply_resolve(
         Winner::Seller => Decision::Ok(Phase::Refunding),
         Winner::FiatOwed if chat_shared => Decision::Ok(Phase::Refunding),
         Winner::FiatOwed => Decision::Reject(
-            "send this trade's chat to the solver. The receipt cannot be read without it, so the solver cannot pay the buyer",
+            "send this trade's chat to the solver. The solver cannot read this chat without it, so the solver cannot pay the buyer",
         ),
         Winner::Buyer if !chat_shared => Decision::Reject(
-            "send this trade's chat to the solver. The receipt cannot be read without it, so the solver cannot pay the buyer",
+            "send this trade's chat to the solver. The solver cannot read this chat without it, so the solver cannot pay the buyer",
         ),
         Winner::Buyer if has_invoice => Decision::Ok(Phase::Releasing),
         Winner::Buyer => Decision::Reject("payout invoice is required"),

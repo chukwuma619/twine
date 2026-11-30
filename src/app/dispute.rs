@@ -17,7 +17,7 @@ const MIN_CIPHERTEXT: usize = NIP44_LENGTH_PREFIX + 32;
 const MIN_NIP44: usize = NIP44_HEADER + MIN_CIPHERTEXT + NIP44_MAC;
 const MAX_NIP44: usize = 80_000;
 
-const SEND_CHAT: &str = "send this trade's chat to the solver. The receipt cannot be read without it, so the solver cannot pay the buyer";
+const SEND_CHAT: &str = "send this trade's chat to the solver. The solver cannot read this chat without it, so the solver cannot pay the buyer";
 const INVALID_EVIDENCE: &str = "solver evidence has to be NIP-44 messages addressed to the solver";
 const NOT_TAKEN: &str = "a solver has not taken this dispute";
 

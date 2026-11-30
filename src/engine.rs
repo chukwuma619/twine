@@ -1928,7 +1928,7 @@ const FIAT_OWED_REASON: &str = "The buyer had already paid. The CKB is returning
 const BUYER_UNPAID_REASON: &str =
     "The solver found the buyer did not pay. The CKB is returning to the seller.";
 
-const CHAT_KEY_REQUIRED: &str = "send this trade's chat to the solver. The receipt cannot be read without it, so the solver cannot pay the buyer";
+const CHAT_KEY_REQUIRED: &str = "send this trade's chat to the solver. The solver cannot read this chat without it, so the solver cannot pay the buyer";
 
 const FIAT_WINDOW_CLOSED: &str = "the fiat window has closed. It has to leave 2 hours for the seller to release and 4 hours for the solver before Fiber can no longer start the payout";
 

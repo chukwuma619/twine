@@ -69,7 +69,7 @@ Items already live are not repeated here: hold escrow, the dry-run route gate, t
 
 ### 2. Trust and client
 
-The Flutter app already posts, takes, cancels, chats, attaches a receipt, opens a dispute, and stores the `nsec`. GitHub releases cover desktop and Android. Store listing is still open.
+The Flutter app already posts, takes, cancels, chats, can attach a photo, opens a dispute, and stores the `nsec`. Marking fiat sent does not require that photo. GitHub releases cover desktop and Android. Store listing is still open.
 
 - **Pick the key model before publishing more history.** Reputation mode keeps a stable identity key and signs each trade with a per-trade key. The record attaches when that identity is revealed. Privacy mode uses a fresh key per trade and shows a blank history. Kind `31422` has to name the key that owns the record.
 - **Aggregates in the client**, computed from kind `31422`: settled count, completion rate, median time to pay, median time to release. The events stay the source.
