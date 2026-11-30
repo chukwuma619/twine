@@ -1,5 +1,5 @@
 use crate::price::CkbRates;
-use crate::types::{Outbound, PublicOrder, TradeRecord};
+use crate::types::{Outbound, PublicOrder, PublishedSolver, TradeRecord};
 use crate::{
     CKB_RATES_TAG, Envelope, FIBER_NODE_TAG, KIND_ACTION, KIND_CKB_RATES, KIND_FIBER_NODE,
     KIND_ORDER, KIND_TRADE_RECORD,
@@ -212,6 +212,15 @@ pub async fn publish_outbounds(client: &Client, keys: &Keys, outbound: &[Outboun
                 let event = trade_record_event(keys, record)?;
                 publish_event(client, &event).await?;
             }
+            Outbound::FiberNode(announcement) => {
+                let event = fiber_node_event(
+                    keys,
+                    &announcement.pubkey,
+                    &announcement.solvers,
+                    &announcement.addresses,
+                )?;
+                publish_event(client, &event).await?;
+            }
         }
     }
     Ok(())
@@ -291,23 +300,27 @@ pub fn sender_hex(event: &Event) -> String {
 pub fn fiber_node_event(
     keys: &Keys,
     pubkey: &str,
-    solver: Option<&str>,
+    solvers: &[PublishedSolver],
     addresses: &[String],
 ) -> Result<Event> {
     let pubkey = pubkey.trim();
     if pubkey.is_empty() {
         bail!("fiber node pubkey is empty");
     }
-    let solver = solver.map(str::trim).filter(|value| !value.is_empty());
+    let solvers: Vec<&PublishedSolver> = solvers
+        .iter()
+        .filter(|solver| !solver.pubkey.trim().is_empty())
+        .collect();
     let addresses: Vec<&str> = addresses
         .iter()
         .map(|addr| addr.trim())
         .filter(|addr| !addr.is_empty())
         .collect();
+    let window = (!solvers.is_empty()).then_some(crate::SOLVER_WINDOW_SECS);
     let content = serde_json::json!({
         "pubkey": pubkey,
-        "solver": solver,
-        "solver_window_secs": solver.map(|_| crate::SOLVER_WINDOW_SECS),
+        "solver": solvers,
+        "solver_window_secs": window,
         "addresses": addresses,
     })
     .to_string();
@@ -340,10 +353,10 @@ pub async fn publish_fiber_node(
     client: &Client,
     keys: &Keys,
     pubkey: &str,
-    solver: Option<&str>,
+    solvers: &[PublishedSolver],
     addresses: &[String],
 ) -> Result<()> {
-    let event = fiber_node_event(keys, pubkey, solver, addresses)?;
+    let event = fiber_node_event(keys, pubkey, solvers, addresses)?;
     publish_event(client, &event).await
 }
 
@@ -443,7 +456,7 @@ mod tests {
     #[test]
     fn fiber_node_event_is_signed_by_the_daemon() {
         let keys = Keys::generate();
-        let event = fiber_node_event(&keys, " 02abc ", None, &[]).unwrap();
+        let event = fiber_node_event(&keys, " 02abc ", &[], &[]).unwrap();
         event.verify().unwrap();
         assert_eq!(event.kind, Kind::from(KIND_FIBER_NODE));
         assert!(event.tags.iter().any(|tag| {
@@ -452,19 +465,23 @@ mod tests {
         }));
         let body: serde_json::Value = serde_json::from_str(event.content.as_str()).unwrap();
         assert_eq!(body["pubkey"], "02abc");
-        assert!(body["solver"].is_null());
+        assert!(body["solver"].as_array().unwrap().is_empty());
         assert!(body["solver_window_secs"].is_null());
         let with_solver = fiber_node_event(
             &keys,
             "02abc",
-            Some("solverpk"),
+            &[PublishedSolver {
+                pubkey: "solverpk".into(),
+                permission: crate::SOLVER_READ_WRITE.into(),
+            }],
             &["/ip4/1.2.3.4/tcp/8228".into()],
         )
         .unwrap();
         let solved: serde_json::Value = serde_json::from_str(with_solver.content.as_str()).unwrap();
-        assert_eq!(solved["solver"], "solverpk");
+        assert_eq!(solved["solver"][0]["pubkey"], "solverpk");
+        assert_eq!(solved["solver"][0]["permission"], crate::SOLVER_READ_WRITE);
         assert_eq!(solved["solver_window_secs"], crate::SOLVER_WINDOW_SECS);
         assert_eq!(solved["addresses"][0], "/ip4/1.2.3.4/tcp/8228");
-        assert!(fiber_node_event(&keys, " ", None, &[]).is_err());
+        assert!(fiber_node_event(&keys, " ", &[], &[]).is_err());
     }
 }

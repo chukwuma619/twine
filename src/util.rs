@@ -604,7 +604,7 @@ pub(crate) mod support {
             }
             let db = Arc::new(Db::open_in_memory().expect("sqlite"));
             Self {
-                engine: Engine::new(db, node.rpc.clone(), None),
+                engine: Engine::new(db, node.rpc.clone()),
                 fiber: node.rpc,
                 seller,
                 buyer,

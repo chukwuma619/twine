@@ -4,8 +4,8 @@ use crate::engine::{
 use crate::fiber::FiberRpc;
 use crate::types::Outbound;
 use crate::{
-    Actor, Envelope, Phase, RELEASING, ResolvePayload, Winner, apply_resolve, parse_winner,
-    unix_now,
+    Actor, Envelope, Phase, RELEASING, ResolvePayload, SolverPermission, Winner, apply_resolve,
+    parse_winner, same_nostr, unix_now,
 };
 use anyhow::Result;
 
@@ -39,6 +39,34 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
     };
     let actor = engine.trade_actor(&trade, sender);
     let phase = trade.phase()?;
+    let assigned = engine.db.assigned_solver(&trade.id)?;
+    let holder_permission = match assigned.as_deref() {
+        Some(holder) => engine.db.solver_permission(holder)?,
+        None => None,
+    };
+    // A dispute with nobody live on it has to be taken. Once the hold is already
+    // refunding, a read-write solver can still write the record if the holder was removed.
+    if holder_permission.is_none()
+        && (phase == Phase::Disputed
+            || (assigned.is_none() && matches!(phase, Phase::Refunding | Phase::Expired)))
+    {
+        return Ok(vec![cant_do(
+            sender,
+            Some(trade_id),
+            "a solver has not taken this dispute",
+        )]);
+    }
+    if holder_permission == Some(SolverPermission::Read)
+        && assigned
+            .as_deref()
+            .is_some_and(|holder| same_nostr(holder, sender))
+    {
+        return Ok(vec![cant_do(
+            sender,
+            Some(trade_id),
+            "a read solver cannot resolve a dispute",
+        )]);
+    }
     let window_closed = trade
         .route_by()
         .is_some_and(|deadline| unix_now() >= deadline);

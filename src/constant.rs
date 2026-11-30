@@ -115,6 +115,13 @@ pub const CANCEL: &str = "cancel";
 pub const DISPUTE: &str = "dispute";
 pub const RESOLVE: &str = "resolve";
 pub const MY_TRADES: &str = "my-trades";
+pub const ADD_SOLVER: &str = "add-solver";
+pub const REMOVE_SOLVER: &str = "remove-solver";
+pub const SET_SOLVER: &str = "set-solver";
+pub const TAKE_DISPUTE: &str = "take-dispute";
+
+pub const SOLVER_READ: &str = "read";
+pub const SOLVER_READ_WRITE: &str = "read-write";
 
 pub const PAY_INVOICE: &str = "pay-invoice";
 pub const NEED_INVOICE: &str = "need-invoice";

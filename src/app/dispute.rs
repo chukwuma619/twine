@@ -19,6 +19,7 @@ const MAX_NIP44: usize = 80_000;
 
 const SEND_CHAT: &str = "send this trade's chat to the solver. The receipt cannot be read without it, so the solver cannot pay the buyer";
 const INVALID_EVIDENCE: &str = "solver evidence has to be NIP-44 messages addressed to the solver";
+const NOT_TAKEN: &str = "a solver has not taken this dispute";
 
 pub(crate) async fn on_dispute<F: FiberRpc + 'static>(
     engine: &Engine<F>,
@@ -28,7 +29,7 @@ pub(crate) async fn on_dispute<F: FiberRpc + 'static>(
     let Some(trade_id) = envelope.trade_id.clone() else {
         return Ok(vec![cant_do(sender, None, "trade_id is required")]);
     };
-    if engine.solver.is_none() {
+    if !engine.has_solver() {
         return Ok(vec![cant_do(
             sender,
             Some(trade_id),
@@ -46,8 +47,8 @@ pub(crate) async fn on_dispute<F: FiberRpc + 'static>(
     if let Some(outbound) = engine.refund_due_outbound(&trade).await? {
         return Ok(outbound);
     }
-    if matches!(evidence, SubmittedEvidence::Invalid) {
-        return Ok(vec![cant_do(sender, Some(trade_id), INVALID_EVIDENCE)]);
+    if !matches!(evidence, SubmittedEvidence::None) {
+        return Ok(vec![cant_do(sender, Some(trade_id), NOT_TAKEN)]);
     }
     let actor = engine.trade_actor(&trade, sender);
     let prior = trade.phase()?;
@@ -78,19 +79,14 @@ pub(crate) async fn on_dispute<F: FiberRpc + 'static>(
                 engine.db.set_fiat_opened(&trade.id)?;
             }
             engine.db.set_trade_state(&trade.id, phase.as_str())?;
-            if let SubmittedEvidence::Ready(blobs) = evidence {
-                save_disclosure(engine, &trade.id, sender, &trade.buyer_nostr, blobs)?;
-            }
             engine.watch(&trade.id)?;
             let mut outbound = party_replies(
                 &trade,
                 Envelope::new(DISPUTED)
                     .with_trade(&trade.id)
-                    .with_payload(DisputedPayload {
-                        solver: engine.solver.clone(),
-                    })?,
+                    .with_payload(DisputedPayload { solver: None })?,
             );
-            outbound.extend(solver_notice(engine, &trade.id)?);
+            outbound.extend(solver_notice(engine, &trade.id, None)?);
             Ok(outbound)
         }
         crate::Decision::Reject(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
@@ -113,6 +109,9 @@ async fn attach_evidence<F: FiberRpc + 'static>(
             "only a party to the trade can dispute",
         )]);
     }
+    let Some(solver) = engine.db.assigned_solver(&trade.id)? else {
+        return Ok(vec![cant_do(sender, Some(trade.id.clone()), NOT_TAKEN)]);
+    };
     let blobs = match evidence {
         SubmittedEvidence::Ready(blobs) => blobs,
         SubmittedEvidence::Invalid => {
@@ -127,7 +126,7 @@ async fn attach_evidence<F: FiberRpc + 'static>(
         }
     };
     save_disclosure(engine, &trade.id, sender, &trade.buyer_nostr, blobs)?;
-    solver_notice(engine, &trade.id)
+    solver_notice(engine, &trade.id, Some(&solver))
 }
 
 fn save_disclosure<F>(
@@ -150,29 +149,49 @@ fn disclosure_includes(json: &str, nostr: &str) -> bool {
     rows.iter().any(|row| row.from.eq_ignore_ascii_case(nostr))
 }
 
-fn solver_notice<F>(engine: &Engine<F>, trade_id: &str) -> Result<Vec<Outbound>> {
-    let Some(solver) = engine.solver.as_deref() else {
-        return Ok(Vec::new());
+/// `only` is the assigned solver. `None` tells every appointed solver the case is waiting.
+pub(crate) fn solver_notice<F>(
+    engine: &Engine<F>,
+    trade_id: &str,
+    only: Option<&str>,
+) -> Result<Vec<Outbound>> {
+    let targets = match only {
+        Some(solver) => vec![solver.to_string()],
+        None => engine
+            .db
+            .list_solvers()?
+            .into_iter()
+            .map(|solver| solver.pubkey)
+            .collect(),
     };
     let stored = engine.db.solver_evidence(trade_id)?;
-    if let Some(json) = stored.as_deref()
-        && let Some(reply) = solver_reply(solver, trade_id, json)?
-    {
-        return Ok(vec![reply]);
+    let mut outbound = Vec::new();
+    for solver in targets {
+        if let Some(json) = stored.as_deref()
+            && let Some(reply) = solver_reply(&solver, trade_id, json)?
+        {
+            outbound.push(reply);
+            continue;
+        }
+        outbound.push(Outbound::Reply {
+            to: solver,
+            envelope: Envelope::new(DISPUTED).with_trade(trade_id).with_payload(
+                DisputedPayload {
+                    solver: only.map(str::to_string),
+                },
+            )?,
+        });
     }
-    Ok(vec![Outbound::Reply {
-        to: solver.to_string(),
-        envelope: Envelope::new(DISPUTED).with_trade(trade_id),
-    }])
+    Ok(outbound)
 }
 
-pub(crate) fn pending_evidence_outbounds(
-    db: &crate::db::Db,
-    solver: &str,
-) -> Result<Vec<Outbound>> {
+pub(crate) fn pending_evidence_outbounds(db: &crate::db::Db) -> Result<Vec<Outbound>> {
     let mut outbound = Vec::new();
-    for (trade_id, json) in db.pending_solver_evidence()? {
-        if let Some(reply) = solver_reply(solver, &trade_id, &json)? {
+    for (trade_id, json, solver) in db.pending_solver_evidence()? {
+        let Some(solver) = solver else {
+            continue;
+        };
+        if let Some(reply) = solver_reply(&solver, &trade_id, &json)? {
             outbound.push(reply);
         }
     }
