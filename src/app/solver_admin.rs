@@ -2,10 +2,11 @@ use crate::app::dispute::solver_notice;
 use crate::engine::{Engine, cant_do, party_replies};
 use crate::fiber::FiberRpc;
 use crate::nostr::canonical_party;
+use crate::state::same_nostr;
 use crate::types::Outbound;
-use crate::{
+use crate::types::{
     DISPUTE_IN_PROGRESS, DISPUTE_INITIATED, DISPUTED, DisputedPayload, Envelope,
-    SolverAdminPayload, SolverPermission, same_nostr,
+    SolverAdminPayload, SolverPermission,
 };
 use anyhow::Result;
 use nostr_sdk::prelude::PublicKey;

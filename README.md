@@ -208,7 +208,7 @@ make e2e-down   # stop nodes
 
 | Path | What it is |
 | --- | --- |
-| `src/` | Daemon: trade engine (`engine.rs`), action handlers (`app/`), Nostr, Fiber RPC, SQLite, state machine (`state.rs`). |
+| `src/` | Daemon. `engine/` runs a trade, `app/` is one file per action, plus Nostr, Fiber RPC, SQLite, and `state.rs`. |
 | `tests/e2e/` | Multi-`fnn` e2e harness wrapping a Fiber v0.10.1 checkout. |
 | `docker/` | Fiber node image. |
 | `config/` | Fiber config templates used with the image. |

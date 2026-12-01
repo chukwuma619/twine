@@ -1,9 +1,10 @@
-use crate::price::CkbRates;
-use crate::types::{Outbound, PublicOrder, PublishedSolver, TradeRecord};
-use crate::{
-    CKB_RATES_TAG, Envelope, FIBER_NODE_TAG, KIND_ACTION, KIND_CKB_RATES, KIND_FIBER_NODE,
-    KIND_ORDER, KIND_TRADE_RECORD,
+use crate::constant::{
+    CKB_RATES_TAG, FIBER_NODE_TAG, KIND_ACTION, KIND_CKB_RATES, KIND_FIBER_NODE, KIND_ORDER,
+    KIND_TRADE_RECORD,
 };
+use crate::price::CkbRates;
+use crate::types::Envelope;
+use crate::types::{Outbound, PublicOrder, PublishedSolver, TradeRecord};
 use anyhow::{Context, Result, bail};
 use nostr::nips::nip59::{GiftWrapBuilder, UnwrappedGift};
 use nostr_sdk::prelude::*;
@@ -293,10 +294,6 @@ pub async fn publish_event(client: &Client, event: &Event) -> Result<()> {
     bail!("no relay accepted the event")
 }
 
-pub fn sender_hex(event: &Event) -> String {
-    event.pubkey.to_hex()
-}
-
 pub fn fiber_node_event(
     keys: &Keys,
     pubkey: &str,
@@ -316,7 +313,7 @@ pub fn fiber_node_event(
         .map(|addr| addr.trim())
         .filter(|addr| !addr.is_empty())
         .collect();
-    let window = (!solvers.is_empty()).then_some(crate::SOLVER_WINDOW_SECS);
+    let window = (!solvers.is_empty()).then_some(crate::constant::SOLVER_WINDOW_SECS);
     let content = serde_json::json!({
         "pubkey": pubkey,
         "solver": solvers,
@@ -346,17 +343,6 @@ pub fn ckb_rates_event(keys: &Keys, rates: &CkbRates) -> Result<Event> {
 
 pub async fn publish_ckb_rates(client: &Client, keys: &Keys, rates: &CkbRates) -> Result<()> {
     let event = ckb_rates_event(keys, rates)?;
-    publish_event(client, &event).await
-}
-
-pub async fn publish_fiber_node(
-    client: &Client,
-    keys: &Keys,
-    pubkey: &str,
-    solvers: &[PublishedSolver],
-    addresses: &[String],
-) -> Result<()> {
-    let event = fiber_node_event(keys, pubkey, solvers, addresses)?;
     publish_event(client, &event).await
 }
 
@@ -416,7 +402,7 @@ mod tests {
     fn gift_wrap_round_trip_hides_the_sender() {
         let daemon = Keys::generate();
         let trader = Keys::generate();
-        let envelope = Envelope::new(crate::TAKE);
+        let envelope = Envelope::new(crate::types::TAKE);
         let rumor = EventBuilder::new(
             Kind::from(KIND_ACTION),
             serde_json::to_string(&envelope).unwrap(),
@@ -429,7 +415,7 @@ mod tests {
         assert_ne!(wrap.pubkey, trader.public_key());
         let opened = open_action(&daemon, &wrap).unwrap();
         assert_eq!(opened.sender, trader.public_key().to_hex());
-        assert_eq!(opened.envelope.action, crate::TAKE);
+        assert_eq!(opened.envelope.action, crate::types::TAKE);
         let reply = seal_reply(&daemon, trader.public_key(), &envelope).unwrap();
         let back = open_action(&trader, &reply).unwrap();
         assert_eq!(back.sender, daemon.public_key().to_hex());
@@ -472,15 +458,21 @@ mod tests {
             "02abc",
             &[PublishedSolver {
                 pubkey: "solverpk".into(),
-                permission: crate::SOLVER_READ_WRITE.into(),
+                permission: crate::types::SOLVER_READ_WRITE.into(),
             }],
             &["/ip4/1.2.3.4/tcp/8228".into()],
         )
         .unwrap();
         let solved: serde_json::Value = serde_json::from_str(with_solver.content.as_str()).unwrap();
         assert_eq!(solved["solver"][0]["pubkey"], "solverpk");
-        assert_eq!(solved["solver"][0]["permission"], crate::SOLVER_READ_WRITE);
-        assert_eq!(solved["solver_window_secs"], crate::SOLVER_WINDOW_SECS);
+        assert_eq!(
+            solved["solver"][0]["permission"],
+            crate::types::SOLVER_READ_WRITE
+        );
+        assert_eq!(
+            solved["solver_window_secs"],
+            crate::constant::SOLVER_WINDOW_SECS
+        );
         assert_eq!(solved["addresses"][0], "/ip4/1.2.3.4/tcp/8228");
         assert!(fiber_node_event(&keys, " ", &[], &[]).is_err());
     }

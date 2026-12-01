@@ -1,10 +1,10 @@
+use crate::constant::SOLVER_WINDOW_SECS;
 use crate::engine::{Engine, cant_do, party_replies, release_refusal};
 use crate::fiber::FiberRpc;
+use crate::state::apply_fiat_sent;
 use crate::types::Outbound;
-use crate::{
-    Decision, Envelope, FIAT_SENT_OK, FiatSentOkPayload, FiatSentPayload, Phase,
-    SOLVER_WINDOW_SECS, apply_fiat_sent, unix_now,
-};
+use crate::types::{Decision, Envelope, FIAT_SENT_OK, FiatSentOkPayload, FiatSentPayload, Phase};
+use crate::util::unix_now;
 use anyhow::Result;
 
 pub(crate) async fn on_fiat_sent<F: FiberRpc + 'static>(
@@ -79,7 +79,7 @@ pub(crate) async fn on_fiat_sent<F: FiberRpc + 'static>(
         trade
     };
     match apply_fiat_sent(trade.phase()?, actor, trade.fiat_opened) {
-        crate::Decision::Ok(phase) => {
+        crate::types::Decision::Ok(phase) => {
             if phase == Phase::Releasing && trade.fiat_acknowledged {
                 engine.db.set_trade_state(&trade.id, phase.as_str())?;
                 engine.watch(&trade.id)?;
@@ -101,7 +101,7 @@ pub(crate) async fn on_fiat_sent<F: FiberRpc + 'static>(
                     Envelope::new(FIAT_SENT_OK)
                         .with_trade(&trade.id)
                         .with_payload(FiatSentOkPayload {
-                            release_by: now.saturating_add(crate::RELEASE_GRACE_SECS),
+                            release_by: now.saturating_add(crate::constant::RELEASE_GRACE_SECS),
                             solver_window_secs: SOLVER_WINDOW_SECS,
                         })?,
                 );
@@ -125,7 +125,7 @@ pub(crate) async fn on_fiat_sent<F: FiberRpc + 'static>(
                 Envelope::new(FIAT_SENT_OK).with_trade(&trade.id),
             ))
         }
-        crate::Decision::Reject(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
-        crate::Decision::NoOp => Ok(Vec::new()),
+        crate::types::Decision::Reject(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
+        crate::types::Decision::NoOp => Ok(Vec::new()),
     }
 }

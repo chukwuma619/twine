@@ -1,8 +1,4 @@
-use crate::constant::{
-    ADD_SOLVER, CANCEL, DISPUTE, FIAT_SENT, INVOICE_EXPIRY_SECS, MY_TRADES, NEW_ORDER,
-    PAYOUT_INVOICE, RELEASE, RELEASE_GRACE_SECS, REMOVE_SOLVER, RESOLVE, SET_SOLVER, TAKE,
-    TAKE_DISPUTE,
-};
+use crate::constant::{INVOICE_EXPIRY_SECS, RELEASE_GRACE_SECS};
 use crate::util::{fiat_deadline_secs, payout_deadline_secs, shannons_to_ckb_string};
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -190,6 +186,61 @@ pub enum Decision {
     Reject(&'static str),
 }
 
+pub const NEW_ORDER: &str = "new-order";
+pub const TAKE: &str = "take";
+pub const PAYOUT_INVOICE: &str = "payout-invoice";
+pub const FIAT_SENT: &str = "fiat-sent";
+pub const RELEASE: &str = "release";
+pub const CANCEL: &str = "cancel";
+pub const DISPUTE: &str = "dispute";
+pub const RESOLVE: &str = "resolve";
+pub const MY_TRADES: &str = "my-trades";
+pub const ADD_SOLVER: &str = "add-solver";
+pub const REMOVE_SOLVER: &str = "remove-solver";
+pub const SET_SOLVER: &str = "set-solver";
+pub const TAKE_DISPUTE: &str = "take-dispute";
+
+pub const SOLVER_READ: &str = "read";
+pub const SOLVER_READ_WRITE: &str = "read-write";
+
+pub const PAY_INVOICE: &str = "pay-invoice";
+pub const NEED_ROUTE: &str = "need-route";
+pub const WAITING_FIAT: &str = "waiting-fiat";
+pub const TRADE_RECORD: &str = "trade-record";
+
+pub const OUTCOME_FIAT_OWED: &str = "fiat-owed";
+pub const OUTCOME_BUYER_UNPAID: &str = "buyer-unpaid";
+pub const OUTCOME_UNRESOLVED: &str = "unresolved";
+pub const OUTCOME_SETTLED: &str = "settled";
+
+pub const FIAT_SENT_OK: &str = "fiat-sent-ok";
+pub const NEW_INVOICE: &str = "new-invoice";
+pub const DISPUTED: &str = "disputed";
+
+pub const DISPUTE_INITIATED: &str = "initiated";
+pub const DISPUTE_IN_PROGRESS: &str = "in-progress";
+pub const DISPUTE_RELEASED: &str = "released";
+pub const DISPUTE_AWARDED: &str = "awarded";
+pub const DISPUTE_BUYER_UNPAID: &str = "buyer-unpaid";
+pub const DISPUTE_FIAT_OWED: &str = "fiat-owed";
+
+pub const DISPUTE_BY_BUYER: &str = "buyer";
+pub const DISPUTE_BY_SELLER: &str = "seller";
+pub const DISPUTE_BY_AUTO: &str = "auto";
+
+pub const RESOLUTION_SELLER_RELEASE: &str = "seller-release";
+pub const RESOLUTION_SOLVER_AWARD: &str = "solver-award";
+pub const RESOLUTION_BUYER_UNPAID: &str = "buyer-unpaid";
+pub const RESOLUTION_FIAT_OWED: &str = "fiat-owed";
+
+pub const REFUNDING: &str = "refunding";
+pub const RELEASING: &str = "releasing";
+pub const SETTLED: &str = "settled";
+pub const CANCELED: &str = "canceled";
+pub const EXPIRED: &str = "expired";
+pub const CANT_DO: &str = "cant-do";
+pub const TRADES: &str = "trades";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientAction {
     NewOrder,
@@ -290,17 +341,6 @@ pub struct PayoutInvoicePayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NeedInvoicePayload {
-    pub amount_shannons: String,
-    pub fiat_amount: String,
-    pub fiat_currency: String,
-    pub seller_nostr: String,
-    pub buyer_nostr: String,
-    /// Unix seconds by which the buyer must send the payout invoice.
-    pub submit_by: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FiatSentPayload {
     /// Empty keeps the invoice already stored on the trade.
     #[serde(default)]
@@ -333,16 +373,16 @@ pub enum SolverPermission {
 impl SolverPermission {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim() {
-            crate::SOLVER_READ => Some(Self::Read),
-            crate::SOLVER_READ_WRITE => Some(Self::ReadWrite),
+            crate::types::SOLVER_READ => Some(Self::Read),
+            crate::types::SOLVER_READ_WRITE => Some(Self::ReadWrite),
             _ => None,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Read => crate::SOLVER_READ,
-            Self::ReadWrite => crate::SOLVER_READ_WRITE,
+            Self::Read => crate::types::SOLVER_READ,
+            Self::ReadWrite => crate::types::SOLVER_READ_WRITE,
         }
     }
 }
@@ -451,24 +491,39 @@ pub struct TradeRecordNotice {
 
 impl TradeRecord {
     pub fn fiat_owed(trade: &Trade, fiat_currency: &str, resolution: &str) -> Self {
-        Self::record(trade, fiat_currency, crate::OUTCOME_FIAT_OWED, resolution)
+        Self::record(
+            trade,
+            fiat_currency,
+            crate::types::OUTCOME_FIAT_OWED,
+            resolution,
+        )
     }
 
     pub fn buyer_unpaid(trade: &Trade, fiat_currency: &str, resolution: &str) -> Self {
         Self::record(
             trade,
             fiat_currency,
-            crate::OUTCOME_BUYER_UNPAID,
+            crate::types::OUTCOME_BUYER_UNPAID,
             resolution,
         )
     }
 
     pub fn unresolved(trade: &Trade, fiat_currency: &str, resolution: &str) -> Self {
-        Self::record(trade, fiat_currency, crate::OUTCOME_UNRESOLVED, resolution)
+        Self::record(
+            trade,
+            fiat_currency,
+            crate::types::OUTCOME_UNRESOLVED,
+            resolution,
+        )
     }
 
     pub fn settled(trade: &Trade, fiat_currency: &str, resolution: &str) -> Self {
-        Self::record(trade, fiat_currency, crate::OUTCOME_SETTLED, resolution)
+        Self::record(
+            trade,
+            fiat_currency,
+            crate::types::OUTCOME_SETTLED,
+            resolution,
+        )
     }
 
     fn record(trade: &Trade, fiat_currency: &str, outcome: &str, resolution: &str) -> Self {
@@ -486,12 +541,6 @@ impl TradeRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FiatSentOkPayload {
-    pub release_by: i64,
-    pub solver_window_secs: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseDuePayload {
     pub release_by: i64,
     pub solver_window_secs: i64,
 }
@@ -720,7 +769,7 @@ impl Trade {
     pub fn dispute_open(&self) -> bool {
         matches!(
             self.dispute_status.as_deref(),
-            Some(crate::DISPUTE_INITIATED) | Some(crate::DISPUTE_IN_PROGRESS)
+            Some(crate::types::DISPUTE_INITIATED) | Some(crate::types::DISPUTE_IN_PROGRESS)
         )
     }
 
@@ -738,12 +787,13 @@ impl Trade {
     }
 
     pub fn claim_margin_ms(&self) -> u64 {
-        self.claim_margin_ms.unwrap_or(crate::CLAIM_MARGIN_MS)
+        self.claim_margin_ms
+            .unwrap_or(crate::constant::CLAIM_MARGIN_MS)
     }
 
     pub fn final_tlc_expiry_delta_ms(&self) -> u64 {
         self.final_tlc_expiry_delta_ms
-            .unwrap_or(crate::DEFAULT_FINAL_TLC_EXPIRY_DELTA_MS)
+            .unwrap_or(crate::constant::DEFAULT_FINAL_TLC_EXPIRY_DELTA_MS)
     }
 
     /// Last second the buyer may mark fiat sent.
@@ -778,7 +828,7 @@ impl Trade {
     pub fn solver_deadline(&self) -> Option<i64> {
         self.fiat_sent_at.map(|at| {
             at.saturating_add(RELEASE_GRACE_SECS)
-                .saturating_add(crate::SOLVER_WINDOW_SECS)
+                .saturating_add(crate::constant::SOLVER_WINDOW_SECS)
         })
     }
 }

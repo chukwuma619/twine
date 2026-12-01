@@ -1,7 +1,8 @@
 use crate::engine::{Engine, cant_do};
 use crate::fiber::FiberRpc;
+use crate::state::{apply_cancel, order_actor};
 use crate::types::Outbound;
-use crate::{CANCELED, CancelPayload, Envelope, InvoiceStatus, Phase, apply_cancel, order_actor};
+use crate::types::{CANCELED, CancelPayload, Envelope, InvoiceStatus, Phase};
 use anyhow::Result;
 
 pub(crate) async fn on_cancel<F: FiberRpc + 'static>(
@@ -30,7 +31,7 @@ pub(crate) async fn on_cancel<F: FiberRpc + 'static>(
     }
     let actor = order_actor(&order.maker_nostr, None, sender);
     match apply_cancel(Phase::Pending, actor, None) {
-        crate::Decision::Ok(Phase::Canceled) => {
+        crate::types::Decision::Ok(Phase::Canceled) => {
             if let Err(error) = engine.db.cancel_order(&order.id) {
                 return Ok(vec![cant_do(sender, None, &error.to_string())]);
             }
@@ -45,7 +46,7 @@ pub(crate) async fn on_cancel<F: FiberRpc + 'static>(
                 },
             ])
         }
-        crate::Decision::Reject(reason) => Ok(vec![cant_do(sender, None, reason)]),
+        crate::types::Decision::Reject(reason) => Ok(vec![cant_do(sender, None, reason)]),
         _ => Ok(vec![cant_do(sender, None, "cannot cancel order")]),
     }
 }
@@ -71,7 +72,7 @@ async fn cancel_trade<F: FiberRpc + 'static>(
         Some(InvoiceStatus::Open)
     };
     match apply_cancel(trade.phase()?, actor, invoice_status) {
-        crate::Decision::Ok(Phase::Canceled) => {
+        crate::types::Decision::Ok(Phase::Canceled) => {
             if invoice_status == Some(InvoiceStatus::Open)
                 && let Some(hash) = trade.hold_payment_hash.as_deref()
             {
@@ -79,8 +80,8 @@ async fn cancel_trade<F: FiberRpc + 'static>(
             }
             engine.complete_cancel(&order, &trade).await
         }
-        crate::Decision::Ok(Phase::Expired) => engine.expire_trade(&order, &trade).await,
-        crate::Decision::Reject(reason) => {
+        crate::types::Decision::Ok(Phase::Expired) => engine.expire_trade(&order, &trade).await,
+        crate::types::Decision::Reject(reason) => {
             Ok(vec![cant_do(sender, Some(trade_id.to_string()), reason)])
         }
         _ => Ok(vec![cant_do(

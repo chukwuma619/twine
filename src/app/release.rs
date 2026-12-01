@@ -1,7 +1,9 @@
 use crate::engine::{Engine, cant_do, release_refusal};
 use crate::fiber::FiberRpc;
+use crate::state::apply_release;
+use crate::types::Envelope;
 use crate::types::Outbound;
-use crate::{Envelope, apply_release, unix_now};
+use crate::util::unix_now;
 use anyhow::Result;
 
 pub(crate) async fn on_release<F: FiberRpc + 'static>(
@@ -33,13 +35,13 @@ pub(crate) async fn on_release<F: FiberRpc + 'static>(
         trade.dispute_open(),
         trade.fiat_opened,
     ) {
-        crate::Decision::Ok(_) => match engine.start_release(&trade.id)? {
+        crate::types::Decision::Ok(_) => match engine.start_release(&trade.id)? {
             Ok(()) => {
                 if trade.dispute_open() {
                     engine.db.close_dispute(
                         &trade.id,
-                        crate::DISPUTE_RELEASED,
-                        crate::RESOLUTION_SELLER_RELEASE,
+                        crate::types::DISPUTE_RELEASED,
+                        crate::types::RESOLUTION_SELLER_RELEASE,
                     )?;
                 }
                 engine.watch(&trade.id)?;
@@ -47,7 +49,7 @@ pub(crate) async fn on_release<F: FiberRpc + 'static>(
             }
             Err(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
         },
-        crate::Decision::Reject(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
-        crate::Decision::NoOp => Ok(Vec::new()),
+        crate::types::Decision::Reject(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
+        crate::types::Decision::NoOp => Ok(Vec::new()),
     }
 }

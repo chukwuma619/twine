@@ -1,8 +1,9 @@
+use crate::app::order::validate_new_order;
 use crate::engine::{Engine, cant_do};
 use crate::fiber::FiberRpc;
 use crate::nostr::canonical_party;
+use crate::types::{Envelope, NewOrderPayload, OrderStatus, Side};
 use crate::types::{Order, Outbound};
-use crate::{Envelope, NewOrderPayload, OrderStatus, Side, validate_new_order};
 use anyhow::Result;
 use uuid::Uuid;
 
@@ -25,7 +26,7 @@ pub(crate) async fn on_new_order<F: FiberRpc + 'static>(
     if Side::parse(payload.side.trim()) != Some(Side::Sell) {
         return Ok(vec![cant_do(sender, None, "side must be sell")]);
     }
-    let payment_method = match crate::normalize_payment_method(&payload.payment_method) {
+    let payment_method = match crate::util::normalize_payment_method(&payload.payment_method) {
         Ok(method) => method,
         Err(error) => return Ok(vec![cant_do(sender, None, error)]),
     };
@@ -50,7 +51,7 @@ pub(crate) async fn on_new_order<F: FiberRpc + 'static>(
         min: payload.min,
         max: payload.max,
         status: OrderStatus::Open.as_str().into(),
-        hold_secs: crate::HOLD_SECS,
+        hold_secs: crate::constant::HOLD_SECS,
         reserved_shannons: 0,
         payment_method,
     };

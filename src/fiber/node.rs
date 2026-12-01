@@ -1,5 +1,6 @@
-use super::{HttpFiber, same_hash};
-use crate::fiber_addr_is_reachable;
+use super::HttpFiber;
+use super::invoice::same_hash;
+use crate::util::fiber_addr_is_reachable;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -81,7 +82,7 @@ fn earliest_inbound_hold(channels: &Value, payment_hash: &str) -> Option<Inbound
     }
     best.map(|(expires_at_ms, channel_delta)| InboundHold {
         expires_at_ms,
-        claim_margin_ms: crate::claim_margin_ms(channel_delta),
+        claim_margin_ms: crate::util::claim_margin_ms(channel_delta),
     })
 }
 
@@ -209,7 +210,7 @@ mod tests {
         assert_eq!(hold.expires_at_ms, 0x28);
         assert_eq!(
             hold.claim_margin_ms,
-            crate::claim_margin_ms(Some(0x1b77400))
+            crate::util::claim_margin_ms(Some(0x1b77400))
         );
         assert!(earliest_inbound_hold(&channels, "0xother").is_none());
     }

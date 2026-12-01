@@ -28,6 +28,8 @@ pub const RELEASE_GRACE_SECS: i64 = 2 * 3_600;
 pub const SOLVER_WINDOW_SECS: i64 = 4 * 3_600;
 
 /// Shortest routing buffer kept after the solver window. Fiber's TLC budget can require more.
+/// Deadline tests check this floor. The send path uses the TLC budget, which is longer.
+#[allow(dead_code)]
 pub const ROUTE_BUFFER_SECS: i64 = 30 * 60;
 
 /// Release `MILLI_SECONDS_PER_EPOCH`. Debug builds use 2 seconds.
@@ -100,6 +102,8 @@ pub const KIND_TRADE_RECORD: u16 = 31422;
 pub const KIND_CKB_RATES: u16 = 31423;
 
 /// Private solver thread. NIP-44 between one party and the solver. Not a NIP.
+/// The app speaks this kind. This process does not subscribe to it.
+#[allow(dead_code)]
 pub const KIND_SOLVER_CHAT: u16 = 4244;
 
 pub const FIBER_NODE_TAG: &str = "fiber-node";
@@ -109,62 +113,4 @@ pub const CKB_RATES_TAG: &str = "ckb-rates";
 /// How often the daemon asks CoinGecko for a fresh CKB rate map.
 pub const CKB_RATE_POLL_SECS: u64 = 300;
 
-pub const NEW_ORDER: &str = "new-order";
-pub const TAKE: &str = "take";
-pub const PAYOUT_INVOICE: &str = "payout-invoice";
-pub const FIAT_SENT: &str = "fiat-sent";
-pub const RELEASE: &str = "release";
-pub const CANCEL: &str = "cancel";
-pub const DISPUTE: &str = "dispute";
-pub const RESOLVE: &str = "resolve";
-pub const MY_TRADES: &str = "my-trades";
-pub const ADD_SOLVER: &str = "add-solver";
-pub const REMOVE_SOLVER: &str = "remove-solver";
-pub const SET_SOLVER: &str = "set-solver";
-pub const TAKE_DISPUTE: &str = "take-dispute";
-
-pub const SOLVER_READ: &str = "read";
-pub const SOLVER_READ_WRITE: &str = "read-write";
-
-pub const PAY_INVOICE: &str = "pay-invoice";
-pub const NEED_INVOICE: &str = "need-invoice";
-pub const NEED_ROUTE: &str = "need-route";
-pub const WAITING_FIAT: &str = "waiting-fiat";
-pub const TRADE_RECORD: &str = "trade-record";
-
-pub const OUTCOME_FIAT_OWED: &str = "fiat-owed";
-pub const OUTCOME_BUYER_UNPAID: &str = "buyer-unpaid";
-pub const OUTCOME_UNRESOLVED: &str = "unresolved";
-pub const OUTCOME_SETTLED: &str = "settled";
-
 pub const MAX_PAYMENT_METHOD_CHARS: usize = 40;
-pub const FIAT_SENT_OK: &str = "fiat-sent-ok";
-pub const RELEASE_DUE: &str = "release-due";
-pub const NEW_INVOICE: &str = "new-invoice";
-pub const DISPUTED: &str = "disputed";
-
-pub const DISPUTE_INITIATED: &str = "initiated";
-pub const DISPUTE_IN_PROGRESS: &str = "in-progress";
-pub const DISPUTE_RELEASED: &str = "released";
-pub const DISPUTE_AWARDED: &str = "awarded";
-pub const DISPUTE_BUYER_UNPAID: &str = "buyer-unpaid";
-pub const DISPUTE_FIAT_OWED: &str = "fiat-owed";
-
-pub const DISPUTE_BY_BUYER: &str = "buyer";
-pub const DISPUTE_BY_SELLER: &str = "seller";
-pub const DISPUTE_BY_AUTO: &str = "auto";
-
-pub const RESOLUTION_SELLER_RELEASE: &str = "seller-release";
-pub const RESOLUTION_SOLVER_AWARD: &str = "solver-award";
-pub const RESOLUTION_BUYER_UNPAID: &str = "buyer-unpaid";
-pub const RESOLUTION_FIAT_OWED: &str = "fiat-owed";
-
-pub const ASSISTANT_ASK_BUYER: &str = "Did you send the fiat?";
-pub const ASSISTANT_ASK_SELLER: &str = "Did the fiat arrive? A person can take this case.";
-pub const REFUNDING: &str = "refunding";
-pub const RELEASING: &str = "releasing";
-pub const SETTLED: &str = "settled";
-pub const CANCELED: &str = "canceled";
-pub const EXPIRED: &str = "expired";
-pub const CANT_DO: &str = "cant-do";
-pub const TRADES: &str = "trades";

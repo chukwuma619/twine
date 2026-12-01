@@ -334,7 +334,7 @@ async fn trampoline_fee_cap_uses_the_fiber_amount() {
     );
     let hinted = super::decode_hinted_invoice(&invoice).expect("hint");
     let fiber_amount = 1_000_000u128;
-    let amount_hex = crate::hex_u128(fiber_amount);
+    let amount_hex = crate::util::hex_u128(fiber_amount);
     let payment_hash = hinted.payment_hash.clone();
     let payee_hex = hinted.payee.clone();
     let trampoline_hex = hinted.trampoline_hint.clone();

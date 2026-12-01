@@ -419,10 +419,10 @@ mod tests {
     #[test]
     fn hold_deadline_refunds_without_settling() {
         let expires_at_ms = 50_000_000_000;
-        let deadline = crate::payout_deadline_secs(
+        let deadline = crate::util::payout_deadline_secs(
             expires_at_ms,
-            crate::CLAIM_MARGIN_MS,
-            crate::MIN_TLC_EXPIRY_LIMIT_MS,
+            crate::constant::CLAIM_MARGIN_MS,
+            crate::constant::MIN_TLC_EXPIRY_LIMIT_MS,
         );
         assert_eq!(
             apply_clock(Phase::WaitingFiat, deadline - 1, Some(deadline)),
@@ -451,32 +451,37 @@ mod tests {
     fn outgoing_budget_ends_before_fiber_drops_the_incoming_tlc() {
         let now_ms = 1_000_000_000_000;
         let expires_at_ms = now_ms + 36 * 3_600 * 1000;
-        let claim = crate::CLAIM_MARGIN_MS;
-        let crate::PayoutBudget::Send {
+        let claim = crate::constant::CLAIM_MARGIN_MS;
+        let crate::util::PayoutBudget::Send {
             tlc_expiry_limit_ms,
-        } = crate::payout_budget(expires_at_ms, now_ms, claim, 24 * 3_600 * 1000)
+        } = crate::util::payout_budget(expires_at_ms, now_ms, claim, 24 * 3_600 * 1000)
         else {
             panic!("a 36 hour hold fits a 24 hour final hop");
         };
         assert!(now_ms + tlc_expiry_limit_ms as i64 + claim as i64 <= expires_at_ms);
         let late = expires_at_ms - claim as i64 - 60_000;
         assert_eq!(
-            crate::payout_budget(expires_at_ms, late, claim, crate::MIN_TLC_EXPIRY_LIMIT_MS),
-            crate::PayoutBudget::Refund
+            crate::util::payout_budget(
+                expires_at_ms,
+                late,
+                claim,
+                crate::constant::MIN_TLC_EXPIRY_LIMIT_MS
+            ),
+            crate::util::PayoutBudget::Refund
         );
         let mid = now_ms + 20 * 3_600 * 1000;
         assert_eq!(
-            crate::payout_budget(expires_at_ms, mid, claim, 24 * 3_600 * 1000),
-            crate::PayoutBudget::ShorterInvoice
+            crate::util::payout_budget(expires_at_ms, mid, claim, 24 * 3_600 * 1000),
+            crate::util::PayoutBudget::ShorterInvoice
         );
         assert_eq!(
-            crate::payout_budget(
+            crate::util::payout_budget(
                 expires_at_ms,
                 expires_at_ms + 1,
                 claim,
-                crate::MIN_TLC_EXPIRY_LIMIT_MS
+                crate::constant::MIN_TLC_EXPIRY_LIMIT_MS
             ),
-            crate::PayoutBudget::Refund
+            crate::util::PayoutBudget::Refund
         );
     }
 

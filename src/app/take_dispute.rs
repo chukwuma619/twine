@@ -1,10 +1,9 @@
 use crate::app::dispute::solver_notice;
 use crate::engine::{Engine, cant_do};
 use crate::fiber::FiberRpc;
+use crate::state::same_nostr;
 use crate::types::Outbound;
-use crate::{
-    DISPUTE_IN_PROGRESS, DISPUTED, DisputedPayload, Envelope, SolverPermission, same_nostr,
-};
+use crate::types::{DISPUTE_IN_PROGRESS, DISPUTED, DisputedPayload, Envelope, SolverPermission};
 use anyhow::Result;
 use rand::RngCore;
 
@@ -76,7 +75,7 @@ pub(crate) fn on_take_dispute<F: FiberRpc + 'static>(
 
 pub(crate) fn assigned_replies<F: FiberRpc + 'static>(
     engine: &Engine<F>,
-    trade: &crate::Trade,
+    trade: &crate::types::Trade,
     solver: &str,
     by: &str,
 ) -> Result<Vec<Outbound>> {

@@ -4,11 +4,10 @@ use crate::engine::{
     release_refusal,
 };
 use crate::fiber::FiberRpc;
+use crate::state::{Winner, apply_resolve, parse_winner, same_nostr};
 use crate::types::Outbound;
-use crate::{
-    Actor, Envelope, Phase, RELEASING, ResolvePayload, SolverPermission, Winner, apply_resolve,
-    parse_winner, same_nostr, unix_now,
-};
+use crate::types::{Actor, Envelope, Phase, RELEASING, ResolvePayload, SolverPermission};
+use crate::util::unix_now;
 use anyhow::Result;
 
 pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
@@ -139,19 +138,19 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
         trade.chat_key_shared
     };
     match apply_resolve(open, actor, winner, has_invoice, chat_shared) {
-        crate::Decision::Ok(Phase::Refunding) => match winner {
+        crate::types::Decision::Ok(Phase::Refunding) => match winner {
             Winner::Seller => engine.record_buyer_unpaid(&trade).await,
             Winner::Buyer | Winner::FiatOwed => {
                 sealed_fiat_owed(engine, sender, &trade, payload.seal_challenge.as_deref()).await
             }
         },
-        crate::Decision::Ok(Phase::Releasing) => match engine.start_release(&trade.id)? {
+        crate::types::Decision::Ok(Phase::Releasing) => match engine.start_release(&trade.id)? {
             Ok(()) => {
                 engine.db.set_chat_key_shared(&trade.id)?;
                 engine.db.close_dispute(
                     &trade.id,
-                    crate::DISPUTE_AWARDED,
-                    crate::RESOLUTION_SOLVER_AWARD,
+                    crate::types::DISPUTE_AWARDED,
+                    crate::types::RESOLUTION_SOLVER_AWARD,
                 )?;
                 engine.watch(&trade.id)?;
                 Ok(party_replies(
@@ -161,7 +160,7 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
             }
             Err(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
         },
-        crate::Decision::Ok(phase) => match phase {
+        crate::types::Decision::Ok(phase) => match phase {
             Phase::Pending
             | Phase::WaitingInvoice
             | Phase::WaitingHold
@@ -175,15 +174,15 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
             | Phase::Canceled
             | Phase::Expired => Ok(Vec::new()),
         },
-        crate::Decision::Reject(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
-        crate::Decision::NoOp => Ok(Vec::new()),
+        crate::types::Decision::Reject(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
+        crate::types::Decision::NoOp => Ok(Vec::new()),
     }
 }
 
 async fn sealed_fiat_owed<F: FiberRpc + 'static>(
     engine: &Engine<F>,
     sender: &str,
-    trade: &crate::Trade,
+    trade: &crate::types::Trade,
     offered: Option<&str>,
 ) -> Result<Vec<Outbound>> {
     if let Some(reason) = require_chat_seal(engine, trade, offered)? {

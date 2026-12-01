@@ -1,8 +1,10 @@
 use crate::engine::{Engine, cant_do};
 use crate::fiber::FiberRpc;
 use crate::nostr::canonical_party;
+use crate::state::{apply_take, same_nostr};
+use crate::types::{Envelope, Phase, Side, TakePayload};
 use crate::types::{Outbound, Trade};
-use crate::{Envelope, Phase, Side, TakePayload, apply_take, same_nostr, unix_now};
+use crate::util::unix_now;
 use anyhow::{Result, anyhow};
 use uuid::Uuid;
 
@@ -42,8 +44,8 @@ pub(crate) async fn on_take<F: FiberRpc + 'static>(
         return Ok(vec![cant_do(sender, None, "only a sell post can be taken")]);
     }
     match apply_take(Phase::Pending) {
-        crate::Decision::Ok(Phase::WaitingHold) => {}
-        crate::Decision::Reject(reason) => return Ok(vec![cant_do(sender, None, reason)]),
+        crate::types::Decision::Ok(Phase::WaitingHold) => {}
+        crate::types::Decision::Reject(reason) => return Ok(vec![cant_do(sender, None, reason)]),
         _ => return Ok(vec![cant_do(sender, None, "cannot take this order")]),
     }
     let shannons = match validate_take_amount(&payload, &order) {
@@ -121,7 +123,7 @@ fn validate_take_amount(
     payload: &TakePayload,
     order: &crate::types::Order,
 ) -> Result<u128, String> {
-    crate::validate_take(
+    crate::app::order::validate_take(
         &payload.fiat_amount,
         &order.min,
         &order.max,

@@ -1,9 +1,8 @@
 use crate::engine::{Engine, cant_do};
 use crate::fiber::FiberRpc;
+use crate::state::can_open_dispute;
 use crate::types::Outbound;
-use crate::{
-    Actor, DISPUTE_INITIATED, DISPUTED, DisputePayload, DisputedPayload, Envelope, can_open_dispute,
-};
+use crate::types::{Actor, DISPUTE_INITIATED, DISPUTED, DisputePayload, DisputedPayload, Envelope};
 use anyhow::Result;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -24,6 +23,8 @@ pub(crate) const SEAL_MISMATCH: &str =
     "the solver has to return the challenge from the buyer's sealed chat";
 const INVALID_EVIDENCE: &str = "solver evidence has to be NIP-44 messages addressed to the solver";
 const NOT_TAKEN: &str = "a solver has not taken this dispute";
+pub(crate) const ASK_BUYER: &str = "Did you send the fiat?";
+pub(crate) const ASK_SELLER: &str = "Did the fiat arrive? A person can take this case.";
 
 pub(crate) async fn on_dispute<F: FiberRpc + 'static>(
     engine: &Engine<F>,
@@ -79,13 +80,15 @@ pub(crate) async fn on_dispute<F: FiberRpc + 'static>(
     }
     if matches!(
         prior,
-        crate::Phase::WaitingFiat | crate::Phase::FiatSent | crate::Phase::AwaitingInvoice
+        crate::types::Phase::WaitingFiat
+            | crate::types::Phase::FiatSent
+            | crate::types::Phase::AwaitingInvoice
     ) {
         engine.db.set_fiat_opened(&trade.id)?;
     }
     let by = match actor {
-        Actor::Buyer => crate::DISPUTE_BY_BUYER,
-        Actor::Seller => crate::DISPUTE_BY_SELLER,
+        Actor::Buyer => crate::types::DISPUTE_BY_BUYER,
+        Actor::Seller => crate::types::DISPUTE_BY_SELLER,
         Actor::Maker | Actor::Solver | Actor::Other => {
             return Ok(vec![cant_do(
                 sender,
@@ -101,20 +104,50 @@ pub(crate) async fn on_dispute<F: FiberRpc + 'static>(
 /// Records a dispute beside the current phase and tells the solvers.
 pub(crate) fn open_dispute<F: FiberRpc + 'static>(
     engine: &Engine<F>,
-    trade: &crate::Trade,
+    trade: &crate::types::Trade,
     by: &str,
 ) -> Result<Vec<Outbound>> {
     engine.db.open_dispute(&trade.id, by)?;
-    let mut outbound = crate::app::assistant::opening_questions(trade, by)?;
+    let mut outbound = opening_questions(trade, by)?;
     outbound.extend(solver_notice(engine, &trade.id, None)?);
     Ok(outbound)
+}
+
+/// One question for each party, inside the gift wrap they already receive.
+/// The case stays `initiated` until a person takes it.
+fn opening_questions(trade: &crate::types::Trade, by: &str) -> Result<Vec<Outbound>> {
+    let by = Some(by.to_string()).filter(|value| !value.is_empty());
+    Ok(vec![
+        party_question(&trade.buyer_nostr, &trade.id, by.clone(), ASK_BUYER)?,
+        party_question(&trade.seller_nostr, &trade.id, by, ASK_SELLER)?,
+    ])
+}
+
+fn party_question(
+    to: &str,
+    trade_id: &str,
+    by: Option<String>,
+    question: &str,
+) -> Result<Outbound> {
+    Ok(Outbound::Reply {
+        to: to.to_string(),
+        envelope: Envelope::new(DISPUTED)
+            .with_trade(trade_id)
+            .with_payload(DisputedPayload {
+                solver: None,
+                status: DISPUTE_INITIATED.to_string(),
+                by,
+                question: Some(question.to_string()),
+                seal_challenge: None,
+            })?,
+    })
 }
 
 /// A dispute is already open. A later message can still seal this trade's chat for the solver.
 async fn attach_evidence<F: FiberRpc + 'static>(
     engine: &Engine<F>,
     sender: &str,
-    trade: &crate::Trade,
+    trade: &crate::types::Trade,
     evidence: SubmittedEvidence,
 ) -> Result<Vec<Outbound>> {
     let actor = engine.trade_actor(trade, sender);
@@ -160,7 +193,7 @@ fn save_disclosure<F>(
 /// buyer's ciphertext is on file, is what marks the chat as shared.
 pub(crate) fn require_chat_seal<F>(
     engine: &Engine<F>,
-    trade: &crate::Trade,
+    trade: &crate::types::Trade,
     offered: Option<&str>,
 ) -> Result<Option<&'static str>> {
     let json = engine.db.solver_evidence(&trade.id)?;

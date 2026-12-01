@@ -1,5 +1,6 @@
 use super::{HttpFiber, InvoiceRpc, ParsedInvoice, PaymentInfo};
-use crate::{MAX_FEE_RATE, TRAMPOLINE_MAX_FEE_RATE, hex_u64, hex_u128};
+use crate::constant::{MAX_FEE_RATE, TRAMPOLINE_MAX_FEE_RATE};
+use crate::util::{hex_u64, hex_u128};
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::json;

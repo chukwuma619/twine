@@ -1,7 +1,7 @@
 use crate::engine::Engine;
 use crate::fiber::FiberRpc;
+use crate::types::{Envelope, TRADES};
 use crate::types::{Outbound, TradeSnapshot, TradesPayload};
-use crate::{Envelope, TRADES};
 use anyhow::Result;
 
 pub(crate) fn on_my_trades<F: FiberRpc + 'static>(
@@ -17,7 +17,7 @@ pub(crate) fn on_my_trades<F: FiberRpc + 'static>(
         let hold_secs = trade
             .payout_invoice
             .as_deref()
-            .map(|invoice| crate::hold_secs_for_payout(invoice, order.hold_secs))
+            .map(|invoice| crate::util::hold_secs_for_payout(invoice, order.hold_secs))
             .unwrap_or(order.hold_secs);
         snapshots.push(TradeSnapshot::from_trade(
             &trade,

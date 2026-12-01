@@ -1,7 +1,8 @@
 use crate::engine::{Engine, cant_do};
 use crate::fiber::FiberRpc;
+use crate::state::same_nostr;
 use crate::types::Outbound;
-use crate::{Envelope, PayoutInvoicePayload, Phase, same_nostr};
+use crate::types::{Envelope, PayoutInvoicePayload, Phase};
 use anyhow::Result;
 
 pub(crate) async fn on_payout_invoice<F: FiberRpc + 'static>(
