@@ -1,5 +1,6 @@
 //! Messages an app sends the daemon. One file per action.
 
+pub(crate) mod assistant;
 pub(crate) mod cancel;
 pub(crate) mod dispute;
 pub(crate) mod fiat_sent;

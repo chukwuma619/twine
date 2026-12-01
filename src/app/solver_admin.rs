@@ -4,7 +4,8 @@ use crate::fiber::FiberRpc;
 use crate::nostr::canonical_party;
 use crate::types::Outbound;
 use crate::{
-    DISPUTED, DisputedPayload, Envelope, Phase, SolverAdminPayload, SolverPermission, same_nostr,
+    DISPUTE_INITIATED, DISPUTE_IN_PROGRESS, DISPUTED, DisputedPayload, Envelope, SolverAdminPayload,
+    SolverPermission, same_nostr,
 };
 use anyhow::Result;
 use nostr_sdk::prelude::PublicKey;
@@ -69,7 +70,7 @@ pub(crate) fn on_remove_solver<F: FiberRpc + 'static>(
     engine.db.remove_solver(&pubkey)?;
     let mut outbound = confirmed(engine, sender, &envelope.action)?;
     for (trade_id, state) in held {
-        if Phase::parse(&state) != Some(Phase::Disputed) {
+        if state != DISPUTE_INITIATED && state != DISPUTE_IN_PROGRESS {
             continue;
         }
         engine.db.release_assigned_solver(&trade_id)?;
@@ -80,7 +81,11 @@ pub(crate) fn on_remove_solver<F: FiberRpc + 'static>(
             &trade,
             Envelope::new(DISPUTED)
                 .with_trade(&trade.id)
-                .with_payload(DisputedPayload { solver: None })?,
+                .with_payload(DisputedPayload {
+                    solver: None,
+                    status: DISPUTE_INITIATED.to_string(),
+                    by: trade.dispute_by.clone(),
+                })?,
         ));
         outbound.extend(solver_notice(engine, &trade.id, None)?);
     }

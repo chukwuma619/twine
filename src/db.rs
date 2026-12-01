@@ -10,7 +10,8 @@ const TRADE_COLUMNS: &str = "id, order_id, seller_nostr, seller_fiber, buyer_nos
      fiat_amount, shannons, state, hold_payment_hash, hold_invoice, payout_invoice, \
      payout_payment_hash, hold_received_at, hold_created_at, buyer_fiber_addr, \
      hold_expires_at_ms, claim_margin_ms, final_tlc_expiry_delta_ms, fiat_acknowledged, \
-     fiat_opened, fiat_sent_at, chat_key_shared, release_prompted, outcome";
+     fiat_opened, fiat_sent_at, chat_key_shared, release_prompted, outcome, \
+     dispute_status, dispute_by, resolution";
 
 pub struct Db {
     conn: Mutex<Connection>,
@@ -170,6 +171,9 @@ impl Db {
             [],
         );
         let _ = conn.execute("ALTER TABLE trades ADD COLUMN assigned_solver TEXT", []);
+        let _ = conn.execute("ALTER TABLE trades ADD COLUMN dispute_status TEXT", []);
+        let _ = conn.execute("ALTER TABLE trades ADD COLUMN dispute_by TEXT", []);
+        let _ = conn.execute("ALTER TABLE trades ADD COLUMN resolution TEXT", []);
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS solvers (
@@ -731,23 +735,64 @@ impl Db {
         Ok(())
     }
 
+    pub fn open_dispute(&self, id: &str, by: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db");
+        let updated = conn.execute(
+            "UPDATE trades SET dispute_status = ?1, dispute_by = ?2
+             WHERE id = ?3 AND dispute_status IS NULL",
+            params![crate::DISPUTE_INITIATED, by, id],
+        )?;
+        if updated != 1 {
+            bail!("trade {id} already has a dispute");
+        }
+        Ok(())
+    }
+
+    pub fn set_dispute_status(&self, id: &str, status: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db");
+        let updated = conn.execute(
+            "UPDATE trades SET dispute_status = ?1 WHERE id = ?2",
+            params![status, id],
+        )?;
+        if updated != 1 {
+            bail!("trade {id} not found");
+        }
+        Ok(())
+    }
+
+    /// Closes the sidecar and records how the trade ended. The phase stays put.
+    pub fn close_dispute(&self, id: &str, status: &str, resolution: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db");
+        let updated = conn.execute(
+            "UPDATE trades SET dispute_status = ?1, resolution = ?2 WHERE id = ?3",
+            params![status, resolution, id],
+        )?;
+        if updated != 1 {
+            bail!("trade {id} not found");
+        }
+        Ok(())
+    }
+
     pub fn disputes_for_solver(&self, pubkey: &str) -> Result<Vec<(String, String)>> {
         let conn = self.conn.lock().expect("db");
         let mut stmt = conn.prepare(
-            "SELECT id, state, assigned_solver FROM trades WHERE assigned_solver IS NOT NULL",
+            "SELECT id, dispute_status, assigned_solver FROM trades WHERE assigned_solver IS NOT NULL",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(1)?,
                 row.get::<_, String>(2)?,
             ))
         })?;
         let mut held = Vec::new();
         for row in rows {
-            let (id, state, solver) = row?;
+            let (id, status, solver) = row?;
+            let Some(status) = status else {
+                continue;
+            };
             if crate::same_nostr(&solver, pubkey) {
-                held.push((id, state));
+                held.push((id, status));
             }
         }
         Ok(held)
@@ -757,8 +802,10 @@ impl Db {
     pub fn release_assigned_solver(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().expect("db");
         let updated = conn.execute(
-            "UPDATE trades SET assigned_solver = NULL, solver_evidence = NULL, chat_key_shared = 0, evidence_pending = 0 WHERE id = ?1",
-            params![id],
+            "UPDATE trades SET assigned_solver = NULL, solver_evidence = NULL, chat_key_shared = 0, evidence_pending = 0,
+                dispute_status = CASE WHEN dispute_status = ?2 THEN ?3 ELSE dispute_status END
+             WHERE id = ?1",
+            params![id, crate::DISPUTE_IN_PROGRESS, crate::DISPUTE_INITIATED],
         )?;
         if updated != 1 {
             bail!("trade {id} not found");
@@ -789,11 +836,11 @@ impl Db {
     }
 
     /// Stores the public outcome the first time. A later write does not replace it.
-    pub fn set_outcome_once(&self, id: &str, outcome: &str) -> Result<bool> {
+    pub fn set_outcome_once(&self, id: &str, outcome: &str, resolution: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("db");
         let updated = conn.execute(
-            "UPDATE trades SET outcome = ?1 WHERE id = ?2 AND outcome IS NULL",
-            params![outcome, id],
+            "UPDATE trades SET outcome = ?1, resolution = ?2 WHERE id = ?3 AND outcome IS NULL",
+            params![outcome, resolution, id],
         )?;
         if updated == 1 {
             return Ok(true);
@@ -830,17 +877,25 @@ impl Db {
         let updated = conn.execute(
             "UPDATE trades SET state = ?1, fiat_acknowledged = 1
              WHERE id = ?2
-               AND state IN (?3, ?4, ?5)
                AND outcome IS NULL
-               AND (fiat_sent_at IS NULL OR fiat_sent_at + ?6 > ?7)",
+               AND (fiat_sent_at IS NULL OR fiat_sent_at + ?3 > ?4)
+               AND (
+                    state IN (?5, ?6)
+                    OR (
+                        state = ?7
+                        AND dispute_status IN (?8, ?9)
+                    )
+               )",
             params![
                 Phase::Releasing.as_str(),
                 id,
-                Phase::FiatSent.as_str(),
-                Phase::AwaitingInvoice.as_str(),
-                Phase::Disputed.as_str(),
                 window,
                 now,
+                Phase::FiatSent.as_str(),
+                Phase::AwaitingInvoice.as_str(),
+                Phase::WaitingFiat.as_str(),
+                crate::DISPUTE_INITIATED,
+                crate::DISPUTE_IN_PROGRESS,
             ],
         )?;
         if updated == 1 {
@@ -1237,6 +1292,9 @@ fn row_to_trade(row: &rusqlite::Row<'_>) -> rusqlite::Result<Trade> {
         chat_key_shared: row.get::<_, i64>(22)? != 0,
         release_prompted: row.get::<_, i64>(23)? != 0,
         outcome: row.get(24)?,
+        dispute_status: row.get(25)?,
+        dispute_by: row.get(26)?,
+        resolution: row.get(27)?,
     })
 }
 
@@ -1289,6 +1347,9 @@ mod tests {
             chat_key_shared: false,
             release_prompted: false,
             outcome: None,
+            dispute_status: None,
+            dispute_by: None,
+            resolution: None,
         }
     }
 
@@ -1466,7 +1527,9 @@ mod tests {
         trade.state = Phase::FiatSent.as_str().into();
         trade.fiat_sent_at = Some(1_700_000_000);
         db.insert_trade(&trade).unwrap();
-        assert!(db.set_outcome_once("trade", "unresolved").unwrap());
+        assert!(db
+            .set_outcome_once("trade", "unresolved", "fiat-owed")
+            .unwrap());
         let now = 1_700_000_000 + 60;
         assert!(!db.begin_release("trade", now).unwrap());
         let stored = db.get_trade("trade").unwrap().unwrap();

@@ -40,7 +40,6 @@ pub fn apply_clock(phase: Phase, now: i64, deadline: Option<i64>) -> Decision {
         | Phase::WaitingFiat
         | Phase::FiatSent
         | Phase::AwaitingInvoice
-        | Phase::Disputed
             if now >= deadline =>
         {
             Decision::Ok(Phase::Refunding)
@@ -80,18 +79,14 @@ pub fn apply_route_failed_after_fiat(phase: Phase) -> Decision {
     }
 }
 
-pub fn apply_fiat_sent(phase: Phase, actor: Actor, fiat_opened: bool) -> Decision {
+pub fn apply_fiat_sent(phase: Phase, actor: Actor, _fiat_opened: bool) -> Decision {
     match (phase, actor) {
         (Phase::AwaitingRoute, Actor::Buyer) => Decision::Reject(
             "the wallet cannot receive yet. Send the same invoice again before paying",
         ),
         (Phase::WaitingFiat, Actor::Buyer) => Decision::Ok(Phase::FiatSent),
         (Phase::AwaitingInvoice, Actor::Buyer) => Decision::Ok(Phase::Releasing),
-        (Phase::Disputed, Actor::Buyer) if fiat_opened => Decision::Ok(Phase::Disputed),
-        (Phase::Disputed, Actor::Buyer) => Decision::Reject(
-            "the wallet cannot receive yet. Send the same invoice again before paying",
-        ),
-        (Phase::WaitingFiat | Phase::AwaitingInvoice | Phase::Disputed, _) => {
+        (Phase::WaitingFiat | Phase::AwaitingInvoice, _) => {
             Decision::Reject("only the buyer can submit a payout invoice")
         }
         _ => Decision::Reject(
@@ -100,21 +95,25 @@ pub fn apply_fiat_sent(phase: Phase, actor: Actor, fiat_opened: bool) -> Decisio
     }
 }
 
-pub fn apply_release(phase: Phase, actor: Actor, has_invoice: bool) -> Decision {
-    match (phase, actor) {
-        (Phase::FiatSent | Phase::AwaitingInvoice | Phase::Disputed, Actor::Seller)
-            if has_invoice =>
-        {
-            Decision::Ok(Phase::Releasing)
-        }
-        (Phase::FiatSent | Phase::AwaitingInvoice | Phase::Disputed, Actor::Seller) => {
-            Decision::Reject("payout invoice is required")
-        }
-        (Phase::FiatSent | Phase::AwaitingInvoice | Phase::Disputed, _) => {
-            Decision::Reject("only the seller can release")
-        }
-        _ => Decision::Reject("release is only valid after fiat is sent or during a dispute"),
+pub fn apply_release(
+    phase: Phase,
+    actor: Actor,
+    has_invoice: bool,
+    dispute_open: bool,
+    fiat_opened: bool,
+) -> Decision {
+    let during_dispute = dispute_open && fiat_opened && phase == Phase::WaitingFiat;
+    let allowed = matches!(phase, Phase::FiatSent | Phase::AwaitingInvoice) || during_dispute;
+    if !allowed {
+        return Decision::Reject("release is only valid after fiat is sent or during a dispute");
     }
+    if actor != Actor::Seller {
+        return Decision::Reject("only the seller can release");
+    }
+    if !has_invoice {
+        return Decision::Reject("payout invoice is required");
+    }
+    Decision::Ok(Phase::Releasing)
 }
 
 pub fn apply_release_succeeded(phase: Phase) -> Decision {
@@ -131,17 +130,18 @@ pub fn apply_release_failed(phase: Phase) -> Decision {
     }
 }
 
-pub fn apply_dispute(phase: Phase, actor: Actor) -> Decision {
+/// A dispute is a record beside the trade. Opening one does not change the phase.
+pub fn can_open_dispute(phase: Phase, actor: Actor) -> Result<(), &'static str> {
     match (phase, actor) {
         (
             Phase::AwaitingRoute | Phase::WaitingFiat | Phase::FiatSent | Phase::AwaitingInvoice,
             Actor::Seller | Actor::Buyer,
-        ) => Decision::Ok(Phase::Disputed),
+        ) => Ok(()),
         (
             Phase::AwaitingRoute | Phase::WaitingFiat | Phase::FiatSent | Phase::AwaitingInvoice,
             _,
-        ) => Decision::Reject("only a party to the trade can dispute"),
-        _ => Decision::Reject("dispute is only valid while the hold is locked"),
+        ) => Err("only a party to the trade can dispute"),
+        _ => Err("dispute is only valid while the hold is locked"),
     }
 }
 
@@ -163,13 +163,13 @@ pub fn parse_winner(value: &str) -> Option<Winner> {
 }
 
 pub fn apply_resolve(
-    phase: Phase,
+    dispute_open: bool,
     actor: Actor,
     winner: Winner,
     has_invoice: bool,
     chat_shared: bool,
 ) -> Decision {
-    if phase != Phase::Disputed {
+    if !dispute_open {
         return Decision::Reject("resolve is only valid during a dispute");
     }
     if actor != Actor::Solver {
@@ -222,7 +222,6 @@ pub fn apply_cancel(phase: Phase, actor: Actor, invoice: Option<InvoiceStatus>) 
         | Phase::FiatSent
         | Phase::Releasing
         | Phase::AwaitingInvoice
-        | Phase::Disputed
         | Phase::Refunding => Decision::Reject("hold is locked; wait for the timelock"),
         _ => Decision::Reject("nothing to cancel"),
     }
@@ -277,7 +276,7 @@ mod tests {
     #[test]
     fn release_then_failed_payout_waits_for_a_new_invoice() {
         assert_eq!(
-            apply_release(Phase::FiatSent, seller(), true),
+            apply_release(Phase::FiatSent, seller(), true, false, true),
             Decision::Ok(Phase::Releasing)
         );
         assert_eq!(
@@ -293,7 +292,7 @@ mod tests {
             Decision::Ok(Phase::Settled)
         );
         assert!(matches!(
-            apply_release(Phase::FiatSent, buyer(), true),
+            apply_release(Phase::FiatSent, buyer(), true, false, true),
             Decision::Reject(_)
         ));
     }
@@ -301,23 +300,27 @@ mod tests {
     #[test]
     fn seller_can_release_during_a_dispute_when_the_buyer_named_an_invoice() {
         assert_eq!(
-            apply_release(Phase::Disputed, seller(), true),
+            apply_release(Phase::WaitingFiat, seller(), true, true, true),
             Decision::Ok(Phase::Releasing)
         );
         assert_eq!(
-            apply_release(Phase::Disputed, seller(), false),
+            apply_release(Phase::WaitingFiat, seller(), false, true, true),
             Decision::Reject("payout invoice is required")
         );
         assert!(matches!(
-            apply_release(Phase::Disputed, buyer(), true),
+            apply_release(Phase::WaitingFiat, buyer(), true, true, true),
+            Decision::Reject(_)
+        ));
+        assert!(matches!(
+            apply_release(Phase::AwaitingRoute, seller(), true, true, false),
             Decision::Reject(_)
         ));
         assert_eq!(
-            apply_fiat_sent(Phase::Disputed, buyer(), true),
-            Decision::Ok(Phase::Disputed)
+            apply_fiat_sent(Phase::WaitingFiat, buyer(), true),
+            Decision::Ok(Phase::FiatSent)
         );
         assert!(matches!(
-            apply_fiat_sent(Phase::Disputed, buyer(), false),
+            apply_fiat_sent(Phase::AwaitingRoute, buyer(), false),
             Decision::Reject(_)
         ));
     }
@@ -430,7 +433,7 @@ mod tests {
             Decision::Ok(Phase::Refunding)
         );
         assert_eq!(
-            apply_clock(Phase::Disputed, deadline, Some(deadline)),
+            apply_clock(Phase::FiatSent, deadline, Some(deadline)),
             Decision::Ok(Phase::Refunding)
         );
         assert_eq!(
@@ -479,50 +482,26 @@ mod tests {
 
     #[test]
     fn dispute_and_resolve() {
+        assert!(can_open_dispute(Phase::WaitingFiat, buyer()).is_ok());
+        assert!(can_open_dispute(Phase::FiatSent, seller()).is_ok());
+        assert!(can_open_dispute(Phase::WaitingFiat, Actor::Solver).is_err());
         assert_eq!(
-            apply_dispute(Phase::WaitingFiat, buyer()),
-            Decision::Ok(Phase::Disputed)
-        );
-        assert_eq!(
-            apply_dispute(Phase::FiatSent, seller()),
-            Decision::Ok(Phase::Disputed)
-        );
-        assert!(matches!(
-            apply_dispute(Phase::WaitingFiat, Actor::Solver),
-            Decision::Reject(_)
-        ));
-        assert_eq!(
-            apply_resolve(Phase::Disputed, Actor::Solver, Winner::Seller, true, false),
+            apply_resolve(true, Actor::Solver, Winner::Seller, true, false),
             Decision::Ok(Phase::Refunding)
         );
         assert_eq!(
-            apply_resolve(
-                Phase::Disputed,
-                Actor::Solver,
-                Winner::FiatOwed,
-                false,
-                true
-            ),
+            apply_resolve(true, Actor::Solver, Winner::FiatOwed, false, true),
             Decision::Ok(Phase::Refunding)
         );
         assert!(matches!(
-            apply_resolve(
-                Phase::Disputed,
-                Actor::Solver,
-                Winner::FiatOwed,
-                true,
-                false
-            ),
+            apply_resolve(true, Actor::Solver, Winner::FiatOwed, true, false),
             Decision::Reject(_)
         ));
         assert!(matches!(
-            apply_resolve(Phase::Disputed, Actor::Solver, Winner::Buyer, true, false),
+            apply_resolve(true, Actor::Solver, Winner::Buyer, true, false),
             Decision::Reject(_)
         ));
-        assert_eq!(
-            apply_dispute(Phase::AwaitingRoute, buyer()),
-            Decision::Ok(Phase::Disputed)
-        );
+        assert!(can_open_dispute(Phase::AwaitingRoute, buyer()).is_ok());
         assert!(matches!(
             apply_fiat_sent(Phase::AwaitingRoute, buyer(), false),
             Decision::Reject(_)
@@ -540,15 +519,19 @@ mod tests {
             Decision::Ok(Phase::AwaitingRoute)
         );
         assert_eq!(
-            apply_resolve(Phase::Disputed, Actor::Solver, Winner::Buyer, true, true),
+            apply_resolve(true, Actor::Solver, Winner::Buyer, true, true),
             Decision::Ok(Phase::Releasing)
         );
         assert_eq!(
-            apply_resolve(Phase::Disputed, Actor::Solver, Winner::Buyer, false, true),
+            apply_resolve(true, Actor::Solver, Winner::Buyer, false, true),
             Decision::Reject("payout invoice is required")
         );
         assert!(matches!(
-            apply_resolve(Phase::Disputed, seller(), Winner::Seller, true, true),
+            apply_resolve(true, seller(), Winner::Seller, true, true),
+            Decision::Reject(_)
+        ));
+        assert!(matches!(
+            apply_resolve(false, Actor::Solver, Winner::Seller, true, true),
             Decision::Reject(_)
         ));
     }
@@ -559,7 +542,10 @@ mod tests {
             apply_expired(Phase::Refunding),
             Decision::Ok(Phase::Expired)
         );
-        assert_eq!(apply_expired(Phase::Disputed), Decision::Ok(Phase::Expired));
+        assert_eq!(
+            apply_expired(Phase::WaitingFiat),
+            Decision::Ok(Phase::Expired)
+        );
         assert!(matches!(apply_expired(Phase::Settled), Decision::Reject(_)));
     }
 }

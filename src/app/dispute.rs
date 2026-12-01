@@ -1,7 +1,9 @@
 use crate::engine::{Engine, cant_do, party_replies};
 use crate::fiber::FiberRpc;
 use crate::types::Outbound;
-use crate::{Actor, DISPUTED, DisputePayload, DisputedPayload, Envelope, apply_dispute};
+use crate::{
+    Actor, DISPUTE_INITIATED, DISPUTED, DisputePayload, DisputedPayload, Envelope, can_open_dispute,
+};
 use anyhow::Result;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -41,7 +43,7 @@ pub(crate) async fn on_dispute<F: FiberRpc + 'static>(
     };
     let payload: DisputePayload = envelope.decode_payload().unwrap_or_default();
     let evidence = submitted_evidence(&payload.solver_evidence);
-    if trade.phase()? == crate::Phase::Disputed {
+    if trade.dispute_open() {
         return attach_evidence(engine, sender, &trade, evidence).await;
     }
     if let Some(outbound) = engine.refund_due_outbound(&trade).await? {
@@ -52,46 +54,70 @@ pub(crate) async fn on_dispute<F: FiberRpc + 'static>(
     }
     let actor = engine.trade_actor(&trade, sender);
     let prior = trade.phase()?;
-    match apply_dispute(prior, actor) {
-        crate::Decision::Ok(phase) => {
-            if actor == Actor::Buyer
-                && let Some(invoice) = payload
-                    .invoice
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|invoice| !invoice.is_empty())
-            {
-                let parsed = match engine.require_same_hold_hash(&trade, invoice).await? {
-                    Ok(parsed) => parsed,
-                    Err(reason) => return Ok(vec![cant_do(sender, Some(trade_id), &reason)]),
-                };
-                engine.db.set_payout_with_final_delta(
-                    &trade.id,
-                    invoice,
-                    None,
-                    parsed.final_tlc_expiry_delta_ms,
-                )?;
-            }
-            if matches!(
-                prior,
-                crate::Phase::WaitingFiat | crate::Phase::FiatSent | crate::Phase::AwaitingInvoice
-            ) {
-                engine.db.set_fiat_opened(&trade.id)?;
-            }
-            engine.db.set_trade_state(&trade.id, phase.as_str())?;
-            engine.watch(&trade.id)?;
-            let mut outbound = party_replies(
-                &trade,
-                Envelope::new(DISPUTED)
-                    .with_trade(&trade.id)
-                    .with_payload(DisputedPayload { solver: None })?,
-            );
-            outbound.extend(solver_notice(engine, &trade.id, None)?);
-            Ok(outbound)
-        }
-        crate::Decision::Reject(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
-        crate::Decision::NoOp => Ok(Vec::new()),
+    if let Err(reason) = can_open_dispute(prior, actor) {
+        return Ok(vec![cant_do(sender, Some(trade_id), reason)]);
     }
+    if actor == Actor::Buyer
+        && let Some(invoice) = payload
+            .invoice
+            .as_deref()
+            .map(str::trim)
+            .filter(|invoice| !invoice.is_empty())
+    {
+        let parsed = match engine.require_same_hold_hash(&trade, invoice).await? {
+            Ok(parsed) => parsed,
+            Err(reason) => return Ok(vec![cant_do(sender, Some(trade_id), &reason)]),
+        };
+        engine.db.set_payout_with_final_delta(
+            &trade.id,
+            invoice,
+            None,
+            parsed.final_tlc_expiry_delta_ms,
+        )?;
+    }
+    if matches!(
+        prior,
+        crate::Phase::WaitingFiat | crate::Phase::FiatSent | crate::Phase::AwaitingInvoice
+    ) {
+        engine.db.set_fiat_opened(&trade.id)?;
+    }
+    let by = match actor {
+        Actor::Buyer => crate::DISPUTE_BY_BUYER,
+        Actor::Seller => crate::DISPUTE_BY_SELLER,
+        Actor::Maker | Actor::Solver | Actor::Other => {
+            return Ok(vec![cant_do(
+                sender,
+                Some(trade_id),
+                "only a party to the trade can dispute",
+            )]);
+        }
+    };
+    engine.watch(&trade.id)?;
+    open_dispute(engine, &trade, by)
+}
+
+/// Records a dispute beside the current phase and tells the solvers.
+pub(crate) fn open_dispute<F: FiberRpc + 'static>(
+    engine: &Engine<F>,
+    trade: &crate::Trade,
+    by: &str,
+) -> Result<Vec<Outbound>> {
+    engine.db.open_dispute(&trade.id, by)?;
+    if let Some(outbound) = crate::app::assistant::take_fresh(engine, trade, by)? {
+        return Ok(outbound);
+    }
+    let mut outbound = party_replies(
+        trade,
+        Envelope::new(DISPUTED).with_trade(&trade.id).with_payload(
+            DisputedPayload {
+                solver: None,
+                status: DISPUTE_INITIATED.to_string(),
+                by: Some(by.to_string()),
+            },
+        )?,
+    );
+    outbound.extend(solver_notice(engine, &trade.id, None)?);
+    Ok(outbound)
 }
 
 /// A dispute is already open. A later message can still seal this trade's chat for the solver.
@@ -173,11 +199,17 @@ pub(crate) fn solver_notice<F>(
             outbound.push(reply);
             continue;
         }
+        let stored = engine.db.get_trade(trade_id)?;
         outbound.push(Outbound::Reply {
             to: solver,
             envelope: Envelope::new(DISPUTED).with_trade(trade_id).with_payload(
                 DisputedPayload {
                     solver: only.map(str::to_string),
+                    status: stored
+                        .as_ref()
+                        .and_then(|trade| trade.dispute_status.clone())
+                        .unwrap_or_else(|| DISPUTE_INITIATED.to_string()),
+                    by: stored.and_then(|trade| trade.dispute_by),
                 },
             )?,
         });

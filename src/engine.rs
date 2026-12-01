@@ -10,7 +10,7 @@ use crate::{
     FIBER_POLL_SECS, INVOICE_EXPIRY_SECS, InvoiceStatus, NEED_ROUTE, NEW_INVOICE,
     NewInvoicePayload, OUTCOME_BUYER_UNPAID, OUTCOME_FIAT_OWED, OUTCOME_SETTLED,
     OUTCOME_UNRESOLVED, Outbound, PAY_INVOICE, PayInvoicePayload, PayoutBudget, Phase, REFUNDING,
-    RELEASE_DUE, ReleaseDuePayload, SETTLED, SOLVER_WINDOW_SECS, TRADE_RECORD, TradeRecord,
+    SETTLED, TRADE_RECORD, TradeRecord,
     TradeRecordNotice, WAITING_FIAT, WaitingFiatPayload, apply_clock, apply_expired,
     apply_release_failed, apply_release_succeeded, apply_route_blocked,
     apply_route_failed_after_fiat, apply_route_ready, hold_lock_shannons, hold_secs_for_payout,
@@ -42,6 +42,7 @@ pub struct Engine<F> {
     pub(crate) fiber: Arc<F>,
     pub(crate) admin: Option<String>,
     pub(crate) daemon_pubkey: Option<String>,
+    assistant: Option<Keys>,
     polls: Arc<Mutex<Option<PollHub>>>,
 }
 
@@ -52,6 +53,7 @@ impl<F> Clone for Engine<F> {
             fiber: self.fiber.clone(),
             admin: self.admin.clone(),
             daemon_pubkey: self.daemon_pubkey.clone(),
+            assistant: self.assistant.clone(),
             polls: self.polls.clone(),
         }
     }
@@ -69,7 +71,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
             .is_some_and(|solvers| !solvers.is_empty())
     }
 
-    pub(crate) fn daemon_is(&self, pubkey: &str) -> bool {
+    pub fn daemon_is(&self, pubkey: &str) -> bool {
         self.daemon_pubkey
             .as_deref()
             .is_some_and(|daemon| crate::same_nostr(daemon, pubkey))
@@ -96,12 +98,28 @@ impl<F: FiberRpc + 'static> Engine<F> {
         self.daemon_pubkey = daemon_pubkey;
     }
 
+    /// Read-only dispute assistant. Its key is not the daemon key.
+    pub fn set_assistant(&mut self, keys: Keys) {
+        self.assistant = Some(keys);
+    }
+
+    pub(crate) fn assistant_pubkey(&self) -> Option<String> {
+        self.assistant
+            .as_ref()
+            .map(|keys| keys.public_key().to_hex())
+    }
+
+    pub(crate) fn assistant_keys(&self) -> Option<&Keys> {
+        self.assistant.as_ref()
+    }
+
     pub fn new(db: Arc<Db>, fiber: Arc<F>) -> Self {
         Self {
             db,
             fiber,
             admin: None,
             daemon_pubkey: None,
+            assistant: None,
             polls: Arc::new(Mutex::new(None)),
         }
     }
@@ -490,7 +508,11 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 let mut outbound =
                     party_replies(trade, Envelope::new(EXPIRED).with_trade(&trade.id));
                 if trade.fiat_acknowledged {
-                    let mut published = self.publish_outcome(trade, OUTCOME_FIAT_OWED)?;
+                    let mut published = self.publish_outcome(
+                        trade,
+                        OUTCOME_FIAT_OWED,
+                        crate::RESOLUTION_FIAT_OWED,
+                    )?;
                     published.append(&mut outbound);
                     outbound = published;
                 } else {
@@ -608,13 +630,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
         let (deadline, reason) = match phase {
             Phase::WaitingHold => (trade.route_by(), None),
             Phase::AwaitingRoute | Phase::WaitingFiat => (trade.pay_by(), Some(FIAT_WINDOW_CLOSED)),
-            // A dispute opened before fiat is marked sent keeps the fiat deadline.
-            Phase::Disputed if trade.fiat_sent_at.is_none() => {
-                (trade.pay_by(), Some(FIAT_WINDOW_CLOSED))
-            }
-            Phase::FiatSent | Phase::AwaitingInvoice | Phase::Disputed | Phase::Releasing => {
-                (trade.route_by(), None)
-            }
+            Phase::FiatSent | Phase::AwaitingInvoice | Phase::Releasing => (trade.route_by(), None),
             _ => (None, None),
         };
         match apply_clock(phase, unix_now(), deadline) {
@@ -624,7 +640,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
         }
     }
 
-    /// One notice after the seller's 2-hour grace, while the hold can still be paid.
+    /// Opens a dispute once, after the seller's 2-hour grace, while a payout can still start.
     fn release_due_notice(&self, trade: &Trade) -> Result<Vec<Outbound>> {
         if !matches!(trade.phase()?, Phase::FiatSent | Phase::AwaitingInvoice)
             || trade.fiat_acknowledged
@@ -639,15 +655,10 @@ impl<F: FiberRpc + 'static> Engine<F> {
             return Ok(Vec::new());
         }
         self.db.set_release_prompted(&trade.id)?;
-        Ok(party_replies(
-            trade,
-            Envelope::new(RELEASE_DUE)
-                .with_trade(&trade.id)
-                .with_payload(ReleaseDuePayload {
-                    release_by,
-                    solver_window_secs: SOLVER_WINDOW_SECS,
-                })?,
-        ))
+        if trade.dispute_open() {
+            return Ok(Vec::new());
+        }
+        crate::app::dispute::open_dispute(self, trade, crate::DISPUTE_BY_AUTO)
     }
 
     /// Solver found the buyer did not pay. Counts on the public trade record.
@@ -656,7 +667,15 @@ impl<F: FiberRpc + 'static> Engine<F> {
             bail!("trade {} already has a public record", trade.id);
         }
         self.db.set_fiat_acknowledged(&trade.id, false)?;
-        let mut outbound = if trade.phase()? == Phase::Disputed {
+        let open = trade.dispute_open();
+        if open {
+            self.db.close_dispute(
+                &trade.id,
+                crate::DISPUTE_BUYER_UNPAID,
+                crate::RESOLUTION_BUYER_UNPAID,
+            )?;
+        }
+        let mut outbound = if open {
             self.refund_for(trade, Some(BUYER_UNPAID_REASON)).await?
         } else {
             party_replies(
@@ -668,7 +687,8 @@ impl<F: FiberRpc + 'static> Engine<F> {
                     })?,
             )
         };
-        let mut published = self.publish_outcome(trade, OUTCOME_BUYER_UNPAID)?;
+        let mut published =
+            self.publish_outcome(trade, OUTCOME_BUYER_UNPAID, crate::RESOLUTION_BUYER_UNPAID)?;
         published.append(&mut outbound);
         Ok(published)
     }
@@ -694,7 +714,12 @@ impl<F: FiberRpc + 'static> Engine<F> {
             )]);
         }
         self.db.set_fiat_acknowledged(&trade.id, true)?;
-        if trade.phase()? == Phase::Disputed {
+        if trade.dispute_open() {
+            self.db.close_dispute(
+                &trade.id,
+                crate::DISPUTE_FIAT_OWED,
+                crate::RESOLUTION_FIAT_OWED,
+            )?;
             return self.begin_refund(trade).await;
         }
         let mut outbound = party_replies(
@@ -705,7 +730,8 @@ impl<F: FiberRpc + 'static> Engine<F> {
                     reason: FIAT_OWED_REASON.to_string(),
                 })?,
         );
-        let mut published = self.publish_outcome(trade, OUTCOME_FIAT_OWED)?;
+        let mut published =
+            self.publish_outcome(trade, OUTCOME_FIAT_OWED, crate::RESOLUTION_FIAT_OWED)?;
         published.append(&mut outbound);
         Ok(published)
     }
@@ -735,7 +761,8 @@ impl<F: FiberRpc + 'static> Engine<F> {
         }
         let mut outbound = party_replies(trade, envelope);
         if acknowledged {
-            let mut published = self.publish_outcome(trade, OUTCOME_FIAT_OWED)?;
+            let mut published =
+                self.publish_outcome(trade, OUTCOME_FIAT_OWED, crate::RESOLUTION_FIAT_OWED)?;
             published.append(&mut outbound);
             outbound = published;
         }
@@ -767,16 +794,27 @@ impl<F: FiberRpc + 'static> Engine<F> {
     }
 
     /// Public record plus the same outcome for the two apps. The first write sticks.
-    fn publish_outcome(&self, trade: &Trade, outcome: &str) -> Result<Vec<Outbound>> {
-        if !self.db.set_outcome_once(&trade.id, outcome)? {
+    fn publish_outcome(
+        &self,
+        trade: &Trade,
+        outcome: &str,
+        resolution: &str,
+    ) -> Result<Vec<Outbound>> {
+        if !self.db.set_outcome_once(&trade.id, outcome, resolution)? {
             return Ok(Vec::new());
         }
         let order = self.require_order(&trade.order_id)?;
         let record = match outcome {
-            OUTCOME_FIAT_OWED => TradeRecord::fiat_owed(trade, &order.fiat_currency),
-            OUTCOME_BUYER_UNPAID => TradeRecord::buyer_unpaid(trade, &order.fiat_currency),
-            OUTCOME_UNRESOLVED => TradeRecord::unresolved(trade, &order.fiat_currency),
-            OUTCOME_SETTLED => TradeRecord::settled(trade, &order.fiat_currency),
+            OUTCOME_FIAT_OWED => {
+                TradeRecord::fiat_owed(trade, &order.fiat_currency, resolution)
+            }
+            OUTCOME_BUYER_UNPAID => {
+                TradeRecord::buyer_unpaid(trade, &order.fiat_currency, resolution)
+            }
+            OUTCOME_UNRESOLVED => {
+                TradeRecord::unresolved(trade, &order.fiat_currency, resolution)
+            }
+            OUTCOME_SETTLED => TradeRecord::settled(trade, &order.fiat_currency, resolution),
             _ => bail!("unknown trade outcome {outcome}"),
         };
         let mut outbound = party_replies(
@@ -785,6 +823,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 .with_trade(&trade.id)
                 .with_payload(TradeRecordNotice {
                     outcome: outcome.to_string(),
+                    resolution: resolution.to_string(),
                 })?,
         );
         outbound.insert(0, Outbound::TradeRecord(record));
@@ -796,8 +835,15 @@ impl<F: FiberRpc + 'static> Engine<F> {
         if !fiat_owed_timeout(trade, unix_now()) {
             return Ok(Vec::new());
         }
+        if trade.dispute_open() {
+            self.db.close_dispute(
+                &trade.id,
+                crate::DISPUTE_FIAT_OWED,
+                crate::RESOLUTION_FIAT_OWED,
+            )?;
+        }
         self.db.set_fiat_acknowledged(&trade.id, true)?;
-        self.publish_outcome(trade, OUTCOME_FIAT_OWED)
+        self.publish_outcome(trade, OUTCOME_FIAT_OWED, crate::RESOLUTION_FIAT_OWED)
     }
 
     /// After fiat-sent is recorded, check the route separately. A missing path moves the
@@ -1668,7 +1714,13 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 }
                 let mut outbound =
                     party_replies(trade, Envelope::new(SETTLED).with_trade(&trade.id));
-                let mut published = self.publish_outcome(trade, OUTCOME_SETTLED)?;
+                let resolution = self
+                    .db
+                    .get_trade(&trade.id)?
+                    .and_then(|current| current.resolution)
+                    .unwrap_or_else(|| crate::RESOLUTION_SELLER_RELEASE.to_string());
+                let mut published =
+                    self.publish_outcome(trade, OUTCOME_SETTLED, &resolution)?;
                 published.append(&mut outbound);
                 Ok(published)
             }
@@ -1804,7 +1856,13 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 match result {
                     Ok(outbound) => {
                         if !outbound.is_empty() {
-                            let _ = publish_outbounds(&client, &keys, &outbound).await;
+                            let _ = publish_outbounds(
+                                &client,
+                                &keys,
+                                engine.assistant_keys(),
+                                &outbound,
+                            )
+                            .await;
                         }
                     }
                     Err(error) => match kind {
@@ -2005,14 +2063,10 @@ fn fiat_owed_timeout(trade: &Trade, now: i64) -> bool {
     if now < deadline {
         return false;
     }
-    matches!(
+        matches!(
         trade.phase().ok(),
         Some(
-            Phase::FiatSent
-                | Phase::AwaitingInvoice
-                | Phase::Disputed
-                | Phase::Refunding
-                | Phase::Expired
+            Phase::FiatSent | Phase::AwaitingInvoice | Phase::Refunding | Phase::Expired
         )
     )
 }
@@ -2350,6 +2404,9 @@ mod tests {
             chat_key_shared: false,
             release_prompted: false,
             outcome: None,
+            dispute_status: None,
+            dispute_by: None,
+            resolution: None,
         })
         .unwrap();
         db.insert_solver("solver", crate::SolverPermission::ReadWrite)
@@ -2542,6 +2599,110 @@ mod tests {
             .unwrap();
         let assigned = engine.db.assigned_solver("trade").unwrap().unwrap();
         assert!(crate::same_nostr(&assigned, &reader.public_key().to_hex()));
+    }
+
+    #[tokio::test]
+    async fn the_assistant_takes_a_fresh_dispute_and_asks_each_party() {
+        use nostr_sdk::prelude::Keys;
+
+        let (mut engine, _) = fake_engine("Received");
+        engine.on_hold_status("trade").await.unwrap();
+        let assistant = Keys::generate();
+        let pubkey = assistant.public_key().to_hex();
+        engine
+            .db
+            .insert_solver(&pubkey, crate::SolverPermission::Read)
+            .unwrap();
+        engine.set_assistant(assistant);
+        let opened = engine
+            .handle("buyer", Envelope::new(DISPUTE).with_trade("trade"))
+            .await
+            .unwrap();
+
+        let trade = engine.db.get_trade("trade").unwrap().unwrap();
+        assert_eq!(trade.state, Phase::WaitingFiat.as_str());
+        assert_eq!(
+            trade.dispute_status.as_deref(),
+            Some(crate::DISPUTE_IN_PROGRESS)
+        );
+        assert_eq!(trade.dispute_by.as_deref(), Some(crate::DISPUTE_BY_BUYER));
+        assert_eq!(
+            engine.db.assigned_solver("trade").unwrap().as_deref(),
+            Some(pubkey.as_str())
+        );
+        let notes: Vec<_> = opened
+            .iter()
+            .filter_map(|item| match item {
+                Outbound::SolverNote(note) => Some(note),
+                Outbound::Reply { .. }
+                | Outbound::PublicOrder(_)
+                | Outbound::TradeRecord(_)
+                | Outbound::FiberNode(_) => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().any(|note| {
+            note.to == "buyer"
+                && note.trade_id == "trade"
+                && note.text == crate::ASSISTANT_ASK_BUYER
+        }));
+        assert!(notes.iter().any(|note| {
+            note.to == "seller"
+                && note.trade_id == "trade"
+                && note.text == crate::ASSISTANT_ASK_SELLER
+        }));
+        let named = opened.iter().any(|item| match item {
+            Outbound::Reply { to, envelope } => {
+                to == "buyer"
+                    && envelope.action == DISPUTED
+                    && envelope
+                        .decode_payload::<crate::DisputedPayload>()
+                        .ok()
+                        .is_some_and(|payload| {
+                            payload.solver.as_deref() == Some(pubkey.as_str())
+                                && payload.status == crate::DISPUTE_IN_PROGRESS
+                        })
+            }
+            Outbound::SolverNote(_)
+            | Outbound::PublicOrder(_)
+            | Outbound::TradeRecord(_)
+            | Outbound::FiberNode(_) => false,
+        });
+        assert!(named);
+
+        let refused = engine
+            .handle(
+                &pubkey,
+                Envelope::new(RESOLVE)
+                    .with_trade("trade")
+                    .with_payload(ResolvePayload {
+                        winner: "seller".into(),
+                        invoice: None,
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(cant_do_reason(&refused).contains("read solver"));
+        assert_eq!(
+            engine
+                .db
+                .get_trade("trade")
+                .unwrap()
+                .unwrap()
+                .dispute_status
+                .as_deref(),
+            Some(crate::DISPUTE_IN_PROGRESS)
+        );
+
+        engine
+            .handle("solver", Envelope::new(crate::TAKE_DISPUTE).with_trade("trade"))
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.db.assigned_solver("trade").unwrap().as_deref(),
+            Some("solver")
+        );
     }
 
     #[tokio::test]
@@ -3162,7 +3323,8 @@ mod tests {
         });
         let payload = payload.expect("fiat-sent payload");
         let trade = engine.db.get_trade("trade").unwrap().unwrap();
-        assert_eq!(trade.state, Phase::Disputed.as_str());
+        assert_eq!(trade.state, Phase::FiatSent.as_str());
+        assert!(trade.dispute_open());
         let sent_at = trade.fiat_sent_at.expect("fiat sent at");
         assert_eq!(payload.release_by, sent_at + crate::RELEASE_GRACE_SECS);
         assert_eq!(payload.solver_window_secs, crate::SOLVER_WINDOW_SECS);
@@ -3196,7 +3358,8 @@ mod tests {
             .unwrap();
         assert!(cant_do_reason(&refused).contains("cannot receive yet"));
         let trade = engine.db.get_trade("trade").unwrap().unwrap();
-        assert_eq!(trade.state, Phase::Disputed.as_str());
+        assert_eq!(trade.state, Phase::AwaitingRoute.as_str());
+        assert!(trade.dispute_open());
         assert!(trade.fiat_sent_at.is_none());
         assert!(!trade.fiat_opened);
     }
@@ -3466,7 +3629,17 @@ mod tests {
             .set_fiat_sent_at("trade", unix_now() - crate::RELEASE_GRACE_SECS - 1)
             .unwrap();
         let due = engine.on_hold_status("trade").await.unwrap();
-        assert!(replies_contain(&due, crate::RELEASE_DUE));
+        assert!(replies_contain(&due, crate::DISPUTED));
+        assert_eq!(
+            engine
+                .db
+                .get_trade("trade")
+                .unwrap()
+                .unwrap()
+                .dispute_by
+                .as_deref(),
+            Some(crate::DISPUTE_BY_AUTO)
+        );
         assert_eq!(
             engine.db.get_trade("trade").unwrap().unwrap().state,
             Phase::FiatSent.as_str()
@@ -5061,7 +5234,10 @@ mod tests {
         assert!(replies_contain(&canceled, CANCELED));
         let published = canceled.iter().find_map(|item| match item {
             Outbound::PublicOrder(order) => Some(order),
-            Outbound::Reply { .. } | Outbound::TradeRecord(_) | Outbound::FiberNode(_) => None,
+            Outbound::Reply { .. }
+            | Outbound::TradeRecord(_)
+            | Outbound::FiberNode(_)
+            | Outbound::SolverNote(_) => None,
         });
         assert_eq!(published.unwrap().status, "canceled");
         let reply = canceled.iter().find_map(|item| match item {
@@ -5075,7 +5251,10 @@ mod tests {
     fn reply_to(out: &[Outbound], to: &str, action: &str) -> bool {
         out.iter().any(|item| match item {
             Outbound::Reply { to: dest, envelope } => dest == to && envelope.action == action,
-            Outbound::PublicOrder(_) | Outbound::TradeRecord(_) | Outbound::FiberNode(_) => false,
+            Outbound::PublicOrder(_)
+            | Outbound::TradeRecord(_)
+            | Outbound::FiberNode(_)
+            | Outbound::SolverNote(_) => false,
         })
     }
 

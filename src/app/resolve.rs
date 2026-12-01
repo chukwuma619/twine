@@ -39,6 +39,7 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
     };
     let actor = engine.trade_actor(&trade, sender);
     let phase = trade.phase()?;
+    let open = trade.dispute_open();
     let assigned = engine.db.assigned_solver(&trade.id)?;
     let holder_permission = match assigned.as_deref() {
         Some(holder) => engine.db.solver_permission(holder)?,
@@ -47,8 +48,7 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
     // A dispute with nobody live on it has to be taken. Once the hold is already
     // refunding, a read-write solver can still write the record if the holder was removed.
     if holder_permission.is_none()
-        && (phase == Phase::Disputed
-            || (assigned.is_none() && matches!(phase, Phase::Refunding | Phase::Expired)))
+        && (open || (assigned.is_none() && matches!(phase, Phase::Refunding | Phase::Expired)))
     {
         return Ok(vec![cant_do(
             sender,
@@ -79,9 +79,7 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
     if actor == Actor::Solver && !window_closed && release_refusal(&trade, unix_now()).is_some() {
         return Ok(vec![cant_do(sender, Some(trade_id), WINDOW_ENDED)]);
     }
-    if matches!(phase, Phase::Refunding | Phase::Expired)
-        || (phase == Phase::Disputed && window_closed)
-    {
+    if matches!(phase, Phase::Refunding | Phase::Expired) || (open && window_closed) {
         if actor != Actor::Solver {
             return Ok(vec![cant_do(
                 sender,
@@ -109,12 +107,18 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
         .payout_invoice
         .as_deref()
         .is_some_and(|invoice| !invoice.trim().is_empty());
-    match apply_resolve(phase, actor, winner, has_invoice, trade.chat_key_shared) {
+    match apply_resolve(open, actor, winner, has_invoice, trade.chat_key_shared) {
         crate::Decision::Ok(Phase::Refunding) => match winner {
             Winner::Seller => engine.record_buyer_unpaid(&trade).await,
             Winner::Buyer | Winner::FiatOwed => engine.record_fiat_owed(&trade, sender).await,
         },
-        crate::Decision::Ok(Phase::Releasing) => match engine.start_release(&trade.id)? {
+        crate::Decision::Ok(Phase::Releasing) => {
+            engine.db.close_dispute(
+                &trade.id,
+                crate::DISPUTE_AWARDED,
+                crate::RESOLUTION_SOLVER_AWARD,
+            )?;
+            match engine.start_release(&trade.id)? {
             Ok(()) => {
                 engine.watch(&trade.id)?;
                 Ok(party_replies(
@@ -123,7 +127,8 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
                 ))
             }
             Err(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
-        },
+            }
+        }
         crate::Decision::Ok(_) => Ok(Vec::new()),
         crate::Decision::Reject(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
         crate::Decision::NoOp => Ok(Vec::new()),

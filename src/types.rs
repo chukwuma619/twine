@@ -17,7 +17,6 @@ pub enum Phase {
     FiatSent,
     Releasing,
     AwaitingInvoice,
-    Disputed,
     Refunding,
     Settled,
     Canceled,
@@ -35,7 +34,6 @@ impl Phase {
             Self::FiatSent => "fiat-sent",
             Self::Releasing => "releasing",
             Self::AwaitingInvoice => "awaiting-invoice",
-            Self::Disputed => "disputed",
             Self::Refunding => "refunding",
             Self::Settled => "settled",
             Self::Canceled => "canceled",
@@ -53,7 +51,6 @@ impl Phase {
             "fiat-sent" => Some(Self::FiatSent),
             "releasing" => Some(Self::Releasing),
             "awaiting-invoice" => Some(Self::AwaitingInvoice),
-            "disputed" => Some(Self::Disputed),
             "refunding" => Some(Self::Refunding),
             "settled" => Some(Self::Settled),
             "canceled" => Some(Self::Canceled),
@@ -72,7 +69,6 @@ impl Phase {
                 | Self::FiatSent
                 | Self::Releasing
                 | Self::AwaitingInvoice
-                | Self::Disputed
                 | Self::Refunding
         )
     }
@@ -85,7 +81,6 @@ impl Phase {
             Self::FiatSent,
             Self::Releasing,
             Self::AwaitingInvoice,
-            Self::Disputed,
             Self::Refunding,
         ]
     }
@@ -101,7 +96,6 @@ impl Phase {
             Self::FiatSent,
             Self::Releasing,
             Self::AwaitingInvoice,
-            Self::Disputed,
             Self::Refunding,
         ]
     }
@@ -411,6 +405,8 @@ pub enum Outbound {
     PublicOrder(PublicOrder),
     TradeRecord(TradeRecord),
     FiberNode(FiberNodeAnnouncement),
+    /// Kind 4244, signed by the assistant key. The daemon cannot read a human solver's thread.
+    SolverNote(SolverNote),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,31 +439,39 @@ pub struct TradeRecord {
     pub fiat_currency: String,
     /// `settled`, `fiat-owed`, `buyer-unpaid`, or `unresolved`.
     pub outcome: String,
+    /// Who ended it: `seller-release`, `solver-award`, `buyer-unpaid`, or `fiat-owed`.
+    pub resolution: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TradeRecordNotice {
     pub outcome: String,
+    pub resolution: String,
 }
 
 impl TradeRecord {
-    pub fn fiat_owed(trade: &Trade, fiat_currency: &str) -> Self {
-        Self::outcome(trade, fiat_currency, crate::OUTCOME_FIAT_OWED)
+    pub fn fiat_owed(trade: &Trade, fiat_currency: &str, resolution: &str) -> Self {
+        Self::record(trade, fiat_currency, crate::OUTCOME_FIAT_OWED, resolution)
     }
 
-    pub fn buyer_unpaid(trade: &Trade, fiat_currency: &str) -> Self {
-        Self::outcome(trade, fiat_currency, crate::OUTCOME_BUYER_UNPAID)
+    pub fn buyer_unpaid(trade: &Trade, fiat_currency: &str, resolution: &str) -> Self {
+        Self::record(
+            trade,
+            fiat_currency,
+            crate::OUTCOME_BUYER_UNPAID,
+            resolution,
+        )
     }
 
-    pub fn unresolved(trade: &Trade, fiat_currency: &str) -> Self {
-        Self::outcome(trade, fiat_currency, crate::OUTCOME_UNRESOLVED)
+    pub fn unresolved(trade: &Trade, fiat_currency: &str, resolution: &str) -> Self {
+        Self::record(trade, fiat_currency, crate::OUTCOME_UNRESOLVED, resolution)
     }
 
-    pub fn settled(trade: &Trade, fiat_currency: &str) -> Self {
-        Self::outcome(trade, fiat_currency, crate::OUTCOME_SETTLED)
+    pub fn settled(trade: &Trade, fiat_currency: &str, resolution: &str) -> Self {
+        Self::record(trade, fiat_currency, crate::OUTCOME_SETTLED, resolution)
     }
 
-    fn outcome(trade: &Trade, fiat_currency: &str, outcome: &str) -> Self {
+    fn record(trade: &Trade, fiat_currency: &str, outcome: &str, resolution: &str) -> Self {
         Self {
             trade_id: trade.id.clone(),
             seller_nostr: trade.seller_nostr.clone(),
@@ -475,6 +479,7 @@ impl TradeRecord {
             fiat_amount: trade.fiat_amount.clone(),
             fiat_currency: fiat_currency.to_string(),
             outcome: outcome.to_string(),
+            resolution: resolution.to_string(),
         }
     }
 }
@@ -527,6 +532,18 @@ pub struct DisputedPayload {
     /// `null` means no solver holds the case. The field is always sent.
     #[serde(default)]
     pub solver: Option<String>,
+    /// `initiated`, `in-progress`, `released`, `awarded`, `buyer-unpaid`, or `fiat-owed`.
+    pub status: String,
+    /// `buyer`, `seller`, or `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolverNote {
+    pub to: String,
+    pub trade_id: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,9 +574,18 @@ pub struct TradeSnapshot {
     /// Method label from the post. Public, so a reload can show it before fiat opens.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub payment_method: String,
-    /// Solver who holds a dispute. `null` when nobody does, including on other phases.
+    /// Solver who holds a dispute. `null` when nobody does, including when none is open.
     #[serde(default)]
     pub solver: Option<String>,
+    /// `initiated` or `in-progress` while open. A closed status names how it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispute_status: Option<String>,
+    /// `buyer`, `seller`, or `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispute_by: Option<String>,
+    /// `seller-release`, `solver-award`, `buyer-unpaid`, or `fiat-owed`, once written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
 }
 
 impl TradeSnapshot {
@@ -589,6 +615,9 @@ impl TradeSnapshot {
             outcome: trade.outcome.clone(),
             payment_method: payment_method.to_string(),
             solver,
+            dispute_status: trade.dispute_status.clone(),
+            dispute_by: trade.dispute_by.clone(),
+            resolution: trade.resolution.clone(),
         }
     }
 }
@@ -673,11 +702,25 @@ pub struct Trade {
     pub release_prompted: bool,
     /// `settled`, `fiat-owed`, `buyer-unpaid`, or `unresolved`, once that record is published.
     pub outcome: Option<String>,
+    /// `initiated` or `in-progress` while a dispute is open. A later status is how it ended.
+    pub dispute_status: Option<String>,
+    /// `buyer`, `seller`, or `auto`.
+    pub dispute_by: Option<String>,
+    /// `seller-release`, `solver-award`, `buyer-unpaid`, or `fiat-owed`.
+    pub resolution: Option<String>,
 }
 
 impl Trade {
     pub fn phase(&self) -> Result<Phase> {
         Phase::parse(&self.state).ok_or_else(|| anyhow!("unknown trade state {}", self.state))
+    }
+
+    /// A solver can still take this case, or the one who holds it can still decide.
+    pub fn dispute_open(&self) -> bool {
+        matches!(
+            self.dispute_status.as_deref(),
+            Some(crate::DISPUTE_INITIATED) | Some(crate::DISPUTE_IN_PROGRESS)
+        )
     }
 
     pub fn lock_by(&self) -> Option<i64> {

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use nostr_sdk::prelude::*;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
@@ -44,8 +44,26 @@ async fn main() -> Result<()> {
         &config.rpc_token,
     )?);
     pin_fiber_node(&db, fiber.as_ref()).await?;
-    let mut engine = Engine::new(db, fiber);
+    let mut engine = Engine::new(db.clone(), fiber);
     engine.set_operator(config.admin.clone(), Some(keys.public_key().to_hex()));
+    let assistant = match config.assistant_secret.as_deref() {
+        Some(secret) => {
+            let assistant = Keys::parse(secret).context("TWINE_ASSISTANT_SECRET")?;
+            let pubkey = assistant.public_key().to_hex();
+            if engine.daemon_is(&pubkey) {
+                bail!("the assistant key cannot be the daemon key");
+            }
+            if engine.db.solver_permission(&pubkey)?.is_none() {
+                engine
+                    .db
+                    .insert_solver(&pubkey, twine_daemon::SolverPermission::Read)?;
+            }
+            engine.set_assistant(assistant.clone());
+            info!(npub = %assistant.public_key().to_bech32()?, "dispute assistant");
+            Some(assistant)
+        }
+        None => None,
+    };
     engine.arm_watchtower().await?;
     let client = connect(&keys, &config.relays).await?;
 
@@ -61,7 +79,13 @@ async fn main() -> Result<()> {
     }
     let rates = Arc::new(Mutex::new(None));
     spawn_ckb_rates(client.clone(), keys.clone(), rates.clone());
-    spawn_relay_maintenance(client.clone(), keys.clone(), engine.clone(), rates);
+    spawn_relay_maintenance(
+        client.clone(),
+        keys.clone(),
+        engine.clone(),
+        assistant.clone(),
+        rates,
+    );
 
     loop {
         let mut notifications = client.notifications();
@@ -94,7 +118,10 @@ async fn main() -> Result<()> {
                     };
                     match engine.handle(&opened.sender, opened.envelope).await {
                         Ok(outbound) => {
-                            if let Err(error) = publish_outbounds(&client, &keys, &outbound).await {
+                            if let Err(error) =
+                                publish_outbounds(&client, &keys, assistant.as_ref(), &outbound)
+                                    .await
+                            {
                                 warn!(%error, "publish failed");
                             } else if let Err(error) = engine.note_evidence_delivered(&outbound) {
                                 warn!(%error, "solver evidence was published but not marked delivered");
@@ -177,6 +204,7 @@ fn spawn_relay_maintenance(
     client: Client,
     keys: Keys,
     engine: Engine<HttpFiber>,
+    assistant: Option<Keys>,
     rates: Arc<Mutex<Option<CkbRates>>>,
 ) {
     let db = engine.db.clone();
@@ -232,7 +260,9 @@ fn spawn_relay_maintenance(
                     }
                 };
                 if !outbound.is_empty() {
-                    if let Err(error) = publish_outbounds(&client, &keys, &outbound).await {
+                    if let Err(error) =
+                        publish_outbounds(&client, &keys, assistant.as_ref(), &outbound).await
+                    {
                         warn!(%error, "solver evidence republish failed");
                     } else if let Err(error) = engine.note_evidence_delivered(&outbound) {
                         warn!(%error, "solver evidence was published but not marked delivered");

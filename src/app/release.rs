@@ -26,9 +26,22 @@ pub(crate) async fn on_release<F: FiberRpc + 'static>(
         .payout_invoice
         .as_deref()
         .is_some_and(|invoice| !invoice.trim().is_empty());
-    match apply_release(trade.phase()?, actor, has_invoice) {
+    match apply_release(
+        trade.phase()?,
+        actor,
+        has_invoice,
+        trade.dispute_open(),
+        trade.fiat_opened,
+    ) {
         crate::Decision::Ok(_) => match engine.start_release(&trade.id)? {
             Ok(()) => {
+                if trade.dispute_open() {
+                    engine.db.close_dispute(
+                        &trade.id,
+                        crate::DISPUTE_RELEASED,
+                        crate::RESOLUTION_SELLER_RELEASE,
+                    )?;
+                }
                 engine.watch(&trade.id)?;
                 Ok(Vec::new())
             }

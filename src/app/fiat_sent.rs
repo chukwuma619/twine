@@ -91,14 +91,10 @@ pub(crate) async fn on_fiat_sent<F: FiberRpc + 'static>(
             } else {
                 phase
             };
-            if phase == Phase::FiatSent || phase == Phase::Disputed {
+            if phase == Phase::FiatSent {
                 let first_report = trade.fiat_sent_at.is_none();
                 let now = trade.fiat_sent_at.unwrap_or_else(unix_now);
-                if phase == Phase::FiatSent {
-                    engine.db.mark_fiat_sent(&trade.id, now)?;
-                } else if first_report {
-                    engine.db.set_fiat_sent_at(&trade.id, now)?;
-                }
+                engine.db.mark_fiat_sent(&trade.id, now)?;
                 engine.watch(&trade.id)?;
                 let mut outbound = party_replies(
                     &trade,

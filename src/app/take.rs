@@ -89,6 +89,9 @@ pub(crate) async fn on_take<F: FiberRpc + 'static>(
         chat_key_shared: false,
         release_prompted: false,
         outcome: None,
+        dispute_status: None,
+        dispute_by: None,
+        resolution: None,
     };
     if let Err(error) = engine.db.commit_take(&trade) {
         return Ok(vec![cant_do(sender, None, &error.to_string())]);

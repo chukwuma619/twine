@@ -99,6 +99,9 @@ pub const KIND_TRADE_RECORD: u16 = 31422;
 /// Public addressable CKB/fiat rates. The `d` tag is [CKB_RATES_TAG]. Not a NIP.
 pub const KIND_CKB_RATES: u16 = 31423;
 
+/// Private solver thread. NIP-44 between one party and the solver. Not a NIP.
+pub const KIND_SOLVER_CHAT: u16 = 4244;
+
 pub const FIBER_NODE_TAG: &str = "fiber-node";
 
 pub const CKB_RATES_TAG: &str = "ckb-rates";
@@ -139,6 +142,25 @@ pub const FIAT_SENT_OK: &str = "fiat-sent-ok";
 pub const RELEASE_DUE: &str = "release-due";
 pub const NEW_INVOICE: &str = "new-invoice";
 pub const DISPUTED: &str = "disputed";
+
+pub const DISPUTE_INITIATED: &str = "initiated";
+pub const DISPUTE_IN_PROGRESS: &str = "in-progress";
+pub const DISPUTE_RELEASED: &str = "released";
+pub const DISPUTE_AWARDED: &str = "awarded";
+pub const DISPUTE_BUYER_UNPAID: &str = "buyer-unpaid";
+pub const DISPUTE_FIAT_OWED: &str = "fiat-owed";
+
+pub const DISPUTE_BY_BUYER: &str = "buyer";
+pub const DISPUTE_BY_SELLER: &str = "seller";
+pub const DISPUTE_BY_AUTO: &str = "auto";
+
+pub const RESOLUTION_SELLER_RELEASE: &str = "seller-release";
+pub const RESOLUTION_SOLVER_AWARD: &str = "solver-award";
+pub const RESOLUTION_BUYER_UNPAID: &str = "buyer-unpaid";
+pub const RESOLUTION_FIAT_OWED: &str = "fiat-owed";
+
+pub const ASSISTANT_ASK_BUYER: &str = "Did you send the fiat?";
+pub const ASSISTANT_ASK_SELLER: &str = "Did the fiat arrive? A person can take this case.";
 pub const REFUNDING: &str = "refunding";
 pub const RELEASING: &str = "releasing";
 pub const SETTLED: &str = "settled";
