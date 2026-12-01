@@ -1,4 +1,4 @@
-use crate::engine::{Engine, cant_do, party_replies};
+use crate::engine::{Engine, cant_do};
 use crate::fiber::FiberRpc;
 use crate::types::Outbound;
 use crate::{
@@ -20,6 +20,8 @@ const MIN_NIP44: usize = NIP44_HEADER + MIN_CIPHERTEXT + NIP44_MAC;
 const MAX_NIP44: usize = 80_000;
 
 const SEND_CHAT: &str = "send this trade's chat to the solver. The solver cannot read this chat without it, so the solver cannot pay the buyer";
+pub(crate) const SEAL_MISMATCH: &str =
+    "the solver has to return the challenge from the buyer's sealed chat";
 const INVALID_EVIDENCE: &str = "solver evidence has to be NIP-44 messages addressed to the solver";
 const NOT_TAKEN: &str = "a solver has not taken this dispute";
 
@@ -103,19 +105,7 @@ pub(crate) fn open_dispute<F: FiberRpc + 'static>(
     by: &str,
 ) -> Result<Vec<Outbound>> {
     engine.db.open_dispute(&trade.id, by)?;
-    if let Some(outbound) = crate::app::assistant::take_fresh(engine, trade, by)? {
-        return Ok(outbound);
-    }
-    let mut outbound = party_replies(
-        trade,
-        Envelope::new(DISPUTED).with_trade(&trade.id).with_payload(
-            DisputedPayload {
-                solver: None,
-                status: DISPUTE_INITIATED.to_string(),
-                by: Some(by.to_string()),
-            },
-        )?,
-    );
+    let mut outbound = crate::app::assistant::opening_questions(trade, by)?;
     outbound.extend(solver_notice(engine, &trade.id, None)?);
     Ok(outbound)
 }
@@ -151,7 +141,7 @@ async fn attach_evidence<F: FiberRpc + 'static>(
             return Ok(vec![cant_do(sender, Some(trade.id.clone()), SEND_CHAT)]);
         }
     };
-    save_disclosure(engine, &trade.id, sender, &trade.buyer_nostr, blobs)?;
+    save_disclosure(engine, &trade.id, sender, blobs)?;
     solver_notice(engine, &trade.id, Some(&solver))
 }
 
@@ -159,15 +149,55 @@ fn save_disclosure<F>(
     engine: &Engine<F>,
     trade_id: &str,
     sender: &str,
-    buyer_nostr: &str,
     blobs: Vec<String>,
 ) -> Result<()> {
     let existing = engine.db.solver_evidence(trade_id)?;
     let json = merge_disclosure(existing.as_deref(), sender, blobs)?;
-    let buyer_shared = disclosure_includes(&json, buyer_nostr);
-    engine
-        .db
-        .save_solver_evidence(trade_id, &json, buyer_shared)
+    engine.db.save_solver_evidence(trade_id, &json)
+}
+
+/// The stored challenge was delivered only to the buyer. Echoing it, while the
+/// buyer's ciphertext is on file, is what marks the chat as shared.
+pub(crate) fn require_chat_seal<F>(
+    engine: &Engine<F>,
+    trade: &crate::Trade,
+    offered: Option<&str>,
+) -> Result<Option<&'static str>> {
+    let json = engine.db.solver_evidence(&trade.id)?;
+    if !json
+        .as_deref()
+        .is_some_and(|json| disclosure_includes(json, &trade.buyer_nostr))
+    {
+        return Ok(Some(SEND_CHAT));
+    }
+    let Some(stored) = trade
+        .seal_challenge
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(Some(SEND_CHAT));
+    };
+    let Some(offered) = offered.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(Some(SEAL_MISMATCH));
+    };
+    if !same_secret(stored, offered) {
+        return Ok(Some(SEAL_MISMATCH));
+    }
+    Ok(None)
+}
+
+fn same_secret(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in left.iter().zip(right.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
 }
 
 fn disclosure_includes(json: &str, nostr: &str) -> bool {
@@ -210,6 +240,8 @@ pub(crate) fn solver_notice<F>(
                         .and_then(|trade| trade.dispute_status.clone())
                         .unwrap_or_else(|| DISPUTE_INITIATED.to_string()),
                     by: stored.and_then(|trade| trade.dispute_by),
+                    question: None,
+                    seal_challenge: None,
                 },
             )?,
         });

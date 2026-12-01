@@ -26,7 +26,6 @@ pub struct Config {
     pub rpc_token: String,
     pub db_path: PathBuf,
     pub admin: Option<String>,
-    pub assistant_secret: Option<String>,
 }
 
 impl Config {
@@ -61,17 +60,6 @@ impl Config {
             Ok(value) => canonical_pubkey(&value, "TWINE_ADMIN")?,
             Err(_) => None,
         };
-        let assistant_secret = match std::env::var("TWINE_ASSISTANT_SECRET") {
-            Ok(value) => {
-                let trimmed = value.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            }
-            Err(_) => None,
-        };
         Ok(Self {
             network,
             invoice_currency: currency,
@@ -81,7 +69,6 @@ impl Config {
             rpc_token,
             db_path,
             admin,
-            assistant_secret,
         })
     }
 }

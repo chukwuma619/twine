@@ -1,11 +1,12 @@
 use crate::app::dispute::solver_notice;
-use crate::engine::{Engine, cant_do, party_replies};
+use crate::engine::{Engine, cant_do};
 use crate::fiber::FiberRpc;
 use crate::types::Outbound;
 use crate::{
     DISPUTE_IN_PROGRESS, DISPUTED, DisputedPayload, Envelope, SolverPermission, same_nostr,
 };
 use anyhow::Result;
+use rand::RngCore;
 
 const NOT_APPOINTED: &str = "only an appointed solver can take a dispute";
 const NOT_DISPUTED: &str = "take-dispute is only valid during a dispute";
@@ -61,13 +62,13 @@ pub(crate) fn on_take_dispute<F: FiberRpc + 'static>(
     {
         outbound.push(Outbound::Reply {
             to: previous,
-            envelope: Envelope::new(DISPUTED).with_trade(&trade_id).with_payload(
-                DisputedPayload {
-                    solver: Some(solver.clone()),
-                    status: DISPUTE_IN_PROGRESS.to_string(),
-                    by: trade.dispute_by.clone(),
-                },
-            )?,
+            envelope: Envelope::new(DISPUTED)
+                .with_trade(&trade_id)
+                .with_payload(named_payload(
+                    Some(solver.clone()),
+                    trade.dispute_by.clone(),
+                    None,
+                ))?,
         });
     }
     Ok(outbound)
@@ -79,16 +80,59 @@ pub(crate) fn assigned_replies<F: FiberRpc + 'static>(
     solver: &str,
     by: &str,
 ) -> Result<Vec<Outbound>> {
-    let mut outbound = party_replies(
-        trade,
-        Envelope::new(DISPUTED)
-            .with_trade(&trade.id)
-            .with_payload(DisputedPayload {
-                solver: Some(solver.to_string()),
-                status: DISPUTE_IN_PROGRESS.to_string(),
-                by: Some(by.to_string()).filter(|value| !value.is_empty()),
-            })?,
-    );
+    let by = Some(by.to_string()).filter(|value| !value.is_empty());
+    let challenge = current_challenge(engine, &trade.id)?;
+    let mut outbound =
+        vec![
+            Outbound::Reply {
+                to: trade.buyer_nostr.clone(),
+                envelope: Envelope::new(DISPUTED).with_trade(&trade.id).with_payload(
+                    named_payload(Some(solver.to_string()), by.clone(), Some(challenge)),
+                )?,
+            },
+            Outbound::Reply {
+                to: trade.seller_nostr.clone(),
+                envelope: Envelope::new(DISPUTED)
+                    .with_trade(&trade.id)
+                    .with_payload(named_payload(Some(solver.to_string()), by, None))?,
+            },
+        ];
     outbound.extend(solver_notice(engine, &trade.id, Some(solver))?);
     Ok(outbound)
+}
+
+/// Reuses the challenge for the solver who already holds the case.
+/// A takeover clears it first, so the next call mints a new one.
+fn current_challenge<F>(engine: &Engine<F>, trade_id: &str) -> Result<String> {
+    if let Some(existing) = engine
+        .db
+        .get_trade(trade_id)?
+        .and_then(|trade| trade.seal_challenge)
+        .filter(|value| !value.trim().is_empty())
+    {
+        return Ok(existing);
+    }
+    let challenge = new_challenge();
+    engine.db.set_seal_challenge(trade_id, &challenge)?;
+    Ok(challenge)
+}
+
+fn new_challenge() -> String {
+    let mut bytes = [0_u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn named_payload(
+    solver: Option<String>,
+    by: Option<String>,
+    seal_challenge: Option<String>,
+) -> DisputedPayload {
+    DisputedPayload {
+        solver,
+        status: DISPUTE_IN_PROGRESS.to_string(),
+        by,
+        question: None,
+        seal_challenge,
+    }
 }

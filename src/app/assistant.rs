@@ -1,42 +1,42 @@
-use crate::engine::Engine;
-use crate::fiber::FiberRpc;
 use crate::types::Outbound;
 use crate::{
-    ASSISTANT_ASK_BUYER, ASSISTANT_ASK_SELLER, DISPUTE_IN_PROGRESS, SolverNote, SolverPermission,
-    same_nostr,
+    ASSISTANT_ASK_BUYER, ASSISTANT_ASK_SELLER, DISPUTE_INITIATED, DISPUTED, DisputedPayload,
+    Envelope,
 };
 use anyhow::Result;
 
-/// A configured read solver takes a fresh case and asks one question each.
-/// It never resolves. A read-write solver can take the case from it.
-pub(crate) fn take_fresh<F: FiberRpc + 'static>(
-    engine: &Engine<F>,
-    trade: &crate::Trade,
-    by: &str,
-) -> Result<Option<Vec<Outbound>>> {
-    let Some(solver) = engine.assistant_pubkey() else {
-        return Ok(None);
-    };
-    if same_nostr(&solver, &trade.buyer_nostr) || same_nostr(&solver, &trade.seller_nostr) {
-        return Ok(None);
-    }
-    if engine.db.solver_permission(&solver)? != Some(SolverPermission::Read) {
-        return Ok(None);
-    }
-    engine.db.set_assigned_solver(&trade.id, &solver)?;
-    engine
-        .db
-        .set_dispute_status(&trade.id, DISPUTE_IN_PROGRESS)?;
-    let mut outbound = crate::app::take_dispute::assigned_replies(engine, trade, &solver, by)?;
-    outbound.push(Outbound::SolverNote(SolverNote {
-        to: trade.buyer_nostr.clone(),
-        trade_id: trade.id.clone(),
-        text: ASSISTANT_ASK_BUYER.to_string(),
-    }));
-    outbound.push(Outbound::SolverNote(SolverNote {
-        to: trade.seller_nostr.clone(),
-        trade_id: trade.id.clone(),
-        text: ASSISTANT_ASK_SELLER.to_string(),
-    }));
-    Ok(Some(outbound))
+/// One question for each party, inside the gift wrap they already receive.
+/// The daemon does not keep a key that can read the answer, and it does not
+/// assign itself as the solver. The case stays `initiated` until a person takes it.
+pub(crate) fn opening_questions(trade: &crate::Trade, by: &str) -> Result<Vec<Outbound>> {
+    let by = Some(by.to_string()).filter(|value| !value.is_empty());
+    Ok(vec![
+        party_question(
+            &trade.buyer_nostr,
+            &trade.id,
+            by.clone(),
+            ASSISTANT_ASK_BUYER,
+        )?,
+        party_question(&trade.seller_nostr, &trade.id, by, ASSISTANT_ASK_SELLER)?,
+    ])
+}
+
+fn party_question(
+    to: &str,
+    trade_id: &str,
+    by: Option<String>,
+    question: &str,
+) -> Result<Outbound> {
+    Ok(Outbound::Reply {
+        to: to.to_string(),
+        envelope: Envelope::new(DISPUTED)
+            .with_trade(trade_id)
+            .with_payload(DisputedPayload {
+                solver: None,
+                status: DISPUTE_INITIATED.to_string(),
+                by,
+                question: Some(question.to_string()),
+                seal_challenge: None,
+            })?,
+    })
 }

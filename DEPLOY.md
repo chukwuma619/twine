@@ -200,7 +200,7 @@ sudo docker exec fiber-node fnn-cli --auth-token "$(tr -d '\n' < /opt/twine/secr
 
 ## Daemon
 
-Still on the VPS, in `/opt/twine`. This writes a new Nostr secret. To keep an existing daemon identity, put that `nsec` or 64-character hex secret in `TWINE_NOSTR_SECRET` after the file is written. `FIBER_NETWORK` matches the node started above. Add `TWINE_ADMIN=<hex pubkey or npub>`. That key adds solvers. `TWINE_ASSISTANT_SECRET` is optional: a second Nostr key, hex or `nsec`, registered as a read solver that asks one question on a new dispute and cannot resolve it. The node announcement includes `solver_window_secs` of 14400 once a solver is appointed. Until then, the daemon refuses disputes.
+Still on the VPS, in `/opt/twine`. This writes a new Nostr secret. To keep an existing daemon identity, put that `nsec` or 64-character hex secret in `TWINE_NOSTR_SECRET` after the file is written. `FIBER_NETWORK` matches the node started above. Add `TWINE_ADMIN=<hex pubkey or npub>`. That key adds solvers. The daemon asks each party one dispute question itself and does not take a second Nostr key for that. The node announcement includes `solver_window_secs` of 14400 once a solver is appointed. Until then, the daemon refuses disputes.
 
 ```bash
 cd /opt/twine
@@ -216,7 +216,6 @@ TWINE_RPC=http://127.0.0.1:8229
 TWINE_RPC_TOKEN=${RPC_TOKEN}
 TWINE_DB=/opt/twine/twine.db
 TWINE_ADMIN=
-TWINE_ASSISTANT_SECRET=
 EOF
 chmod 600 .env
 unset NOSTR_SECRET RPC_TOKEN

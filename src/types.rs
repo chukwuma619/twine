@@ -366,6 +366,8 @@ pub struct ResolvePayload {
     pub winner: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invoice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_challenge: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,8 +407,6 @@ pub enum Outbound {
     PublicOrder(PublicOrder),
     TradeRecord(TradeRecord),
     FiberNode(FiberNodeAnnouncement),
-    /// Kind 4244, signed by the assistant key. The daemon cannot read a human solver's thread.
-    SolverNote(SolverNote),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,13 +537,12 @@ pub struct DisputedPayload {
     /// `buyer`, `seller`, or `auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SolverNote {
-    pub to: String,
-    pub trade_id: String,
-    pub text: String,
+    /// One question for this party. The daemon writes it and does not receive the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// Sent only to the buyer. It belongs inside the sealed chat, not in the solver's copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_challenge: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -696,8 +695,10 @@ pub struct Trade {
     pub fiat_opened: bool,
     /// Unix seconds when the buyer marked fiat sent. Starts the release grace.
     pub fiat_sent_at: Option<i64>,
-    /// The buyer sealed this trade's chat key to the solver. The ciphertext lives in `solver_evidence`.
+    /// The solver returned the challenge that was inside the buyer's sealed chat.
     pub chat_key_shared: bool,
+    /// Random challenge for the current solver. Only the buyer's reply carries it.
+    pub seal_challenge: Option<String>,
     /// The release-grace notice has already been sent.
     pub release_prompted: bool,
     /// `settled`, `fiat-owed`, `buyer-unpaid`, or `unresolved`, once that record is published.

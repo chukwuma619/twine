@@ -10,9 +10,8 @@ use crate::{
     FIBER_POLL_SECS, INVOICE_EXPIRY_SECS, InvoiceStatus, NEED_ROUTE, NEW_INVOICE,
     NewInvoicePayload, OUTCOME_BUYER_UNPAID, OUTCOME_FIAT_OWED, OUTCOME_SETTLED,
     OUTCOME_UNRESOLVED, Outbound, PAY_INVOICE, PayInvoicePayload, PayoutBudget, Phase, REFUNDING,
-    SETTLED, TRADE_RECORD, TradeRecord,
-    TradeRecordNotice, WAITING_FIAT, WaitingFiatPayload, apply_clock, apply_expired,
-    apply_release_failed, apply_release_succeeded, apply_route_blocked,
+    SETTLED, TRADE_RECORD, TradeRecord, TradeRecordNotice, WAITING_FIAT, WaitingFiatPayload,
+    apply_clock, apply_expired, apply_release_failed, apply_release_succeeded, apply_route_blocked,
     apply_route_failed_after_fiat, apply_route_ready, hold_lock_shannons, hold_secs_for_payout,
     invoice_payable_through, payout_budget, payout_invoice_must_last_secs, trade_actor, unix_now,
     unix_now_ms,
@@ -42,7 +41,6 @@ pub struct Engine<F> {
     pub(crate) fiber: Arc<F>,
     pub(crate) admin: Option<String>,
     pub(crate) daemon_pubkey: Option<String>,
-    assistant: Option<Keys>,
     polls: Arc<Mutex<Option<PollHub>>>,
 }
 
@@ -53,7 +51,6 @@ impl<F> Clone for Engine<F> {
             fiber: self.fiber.clone(),
             admin: self.admin.clone(),
             daemon_pubkey: self.daemon_pubkey.clone(),
-            assistant: self.assistant.clone(),
             polls: self.polls.clone(),
         }
     }
@@ -98,28 +95,12 @@ impl<F: FiberRpc + 'static> Engine<F> {
         self.daemon_pubkey = daemon_pubkey;
     }
 
-    /// Read-only dispute assistant. Its key is not the daemon key.
-    pub fn set_assistant(&mut self, keys: Keys) {
-        self.assistant = Some(keys);
-    }
-
-    pub(crate) fn assistant_pubkey(&self) -> Option<String> {
-        self.assistant
-            .as_ref()
-            .map(|keys| keys.public_key().to_hex())
-    }
-
-    pub(crate) fn assistant_keys(&self) -> Option<&Keys> {
-        self.assistant.as_ref()
-    }
-
     pub fn new(db: Arc<Db>, fiber: Arc<F>) -> Self {
         Self {
             db,
             fiber,
             admin: None,
             daemon_pubkey: None,
-            assistant: None,
             polls: Arc::new(Mutex::new(None)),
         }
     }
@@ -805,15 +786,11 @@ impl<F: FiberRpc + 'static> Engine<F> {
         }
         let order = self.require_order(&trade.order_id)?;
         let record = match outcome {
-            OUTCOME_FIAT_OWED => {
-                TradeRecord::fiat_owed(trade, &order.fiat_currency, resolution)
-            }
+            OUTCOME_FIAT_OWED => TradeRecord::fiat_owed(trade, &order.fiat_currency, resolution),
             OUTCOME_BUYER_UNPAID => {
                 TradeRecord::buyer_unpaid(trade, &order.fiat_currency, resolution)
             }
-            OUTCOME_UNRESOLVED => {
-                TradeRecord::unresolved(trade, &order.fiat_currency, resolution)
-            }
+            OUTCOME_UNRESOLVED => TradeRecord::unresolved(trade, &order.fiat_currency, resolution),
             OUTCOME_SETTLED => TradeRecord::settled(trade, &order.fiat_currency, resolution),
             _ => bail!("unknown trade outcome {outcome}"),
         };
@@ -831,7 +808,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
     }
 
     /// The buyer's report stands: publish `fiat-owed` and keep the CKB from being released later.
-    fn publish_fiat_owed_if_due(&self, trade: &Trade) -> Result<Vec<Outbound>> {
+    pub(crate) fn publish_fiat_owed_if_due(&self, trade: &Trade) -> Result<Vec<Outbound>> {
         if !fiat_owed_timeout(trade, unix_now()) {
             return Ok(Vec::new());
         }
@@ -1719,8 +1696,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
                     .get_trade(&trade.id)?
                     .and_then(|current| current.resolution)
                     .unwrap_or_else(|| crate::RESOLUTION_SELLER_RELEASE.to_string());
-                let mut published =
-                    self.publish_outcome(trade, OUTCOME_SETTLED, &resolution)?;
+                let mut published = self.publish_outcome(trade, OUTCOME_SETTLED, &resolution)?;
                 published.append(&mut outbound);
                 Ok(published)
             }
@@ -1856,13 +1832,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 match result {
                     Ok(outbound) => {
                         if !outbound.is_empty() {
-                            let _ = publish_outbounds(
-                                &client,
-                                &keys,
-                                engine.assistant_keys(),
-                                &outbound,
-                            )
-                            .await;
+                            let _ = publish_outbounds(&client, &keys, &outbound).await;
                         }
                     }
                     Err(error) => match kind {
@@ -2053,7 +2023,7 @@ fn probe_from_error(error: &anyhow::Error) -> PayoutProbe {
 }
 
 /// The solver window ended after fiat was marked sent, and nobody decided.
-fn fiat_owed_timeout(trade: &Trade, now: i64) -> bool {
+pub(crate) fn fiat_owed_timeout(trade: &Trade, now: i64) -> bool {
     if trade.fiat_sent_at.is_none() || trade.fiat_acknowledged || trade.outcome.is_some() {
         return false;
     }
@@ -2063,11 +2033,9 @@ fn fiat_owed_timeout(trade: &Trade, now: i64) -> bool {
     if now < deadline {
         return false;
     }
-        matches!(
+    matches!(
         trade.phase().ok(),
-        Some(
-            Phase::FiatSent | Phase::AwaitingInvoice | Phase::Refunding | Phase::Expired
-        )
+        Some(Phase::FiatSent | Phase::AwaitingInvoice | Phase::Refunding | Phase::Expired)
     )
 }
 
@@ -2115,7 +2083,7 @@ mod tests {
     use crate::{
         CANCEL, CANCELED, DISPUTE, DISPUTED, DisputePayload, EXPIRED, FIAT_SENT, FIAT_SENT_OK,
         FiatSentPayload, NEW_INVOICE, NEW_ORDER, NewInvoicePayload, NewOrderPayload, OrderStatus,
-        PAY_INVOICE, PAYOUT_INVOICE, PayoutInvoicePayload, REFUNDING, RELEASE, RESOLVE,
+        PAY_INVOICE, PAYOUT_INVOICE, PayoutInvoicePayload, REFUNDING, RELEASE, RELEASING, RESOLVE,
         ResolvePayload, SETTLED, TAKE, TakePayload, WAITING_FIAT, WaitingFiatPayload,
     };
     use async_trait::async_trait;
@@ -2407,6 +2375,7 @@ mod tests {
             dispute_status: None,
             dispute_by: None,
             resolution: None,
+            seal_challenge: None,
         })
         .unwrap();
         db.insert_solver("solver", crate::SolverPermission::ReadWrite)
@@ -2423,6 +2392,23 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    fn buyer_seal(outbound: &[Outbound]) -> String {
+        outbound
+            .iter()
+            .find_map(|item| match item {
+                Outbound::Reply { to, envelope }
+                    if to == "buyer" && envelope.action == crate::DISPUTED =>
+                {
+                    envelope
+                        .decode_payload::<crate::DisputedPayload>()
+                        .ok()
+                        .and_then(|payload| payload.seal_challenge)
+                }
+                _ => None,
+            })
+            .expect("buyer seal challenge")
     }
 
     #[tokio::test]
@@ -2524,6 +2510,7 @@ mod tests {
                     .with_payload(ResolvePayload {
                         winner: "seller".into(),
                         invoice: None,
+                        seal_challenge: None,
                     })
                     .unwrap(),
             )
@@ -2602,18 +2589,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_assistant_takes_a_fresh_dispute_and_asks_each_party() {
+    async fn opening_a_dispute_asks_each_party_and_leaves_the_case_free() {
         use nostr_sdk::prelude::Keys;
 
-        let (mut engine, _) = fake_engine("Received");
+        let (engine, _) = fake_engine("Received");
         engine.on_hold_status("trade").await.unwrap();
-        let assistant = Keys::generate();
-        let pubkey = assistant.public_key().to_hex();
-        engine
-            .db
-            .insert_solver(&pubkey, crate::SolverPermission::Read)
+        let early = engine
+            .handle(
+                "buyer",
+                Envelope::new(DISPUTE)
+                    .with_trade("trade")
+                    .with_payload(DisputePayload {
+                        invoice: None,
+                        solver_evidence: vec![sample_solver_evidence()],
+                    })
+                    .unwrap(),
+            )
+            .await
             .unwrap();
-        engine.set_assistant(assistant);
+        assert!(cant_do_reason(&early).contains("not taken"));
         let opened = engine
             .handle("buyer", Envelope::new(DISPUTE).with_trade("trade"))
             .await
@@ -2623,82 +2617,75 @@ mod tests {
         assert_eq!(trade.state, Phase::WaitingFiat.as_str());
         assert_eq!(
             trade.dispute_status.as_deref(),
-            Some(crate::DISPUTE_IN_PROGRESS)
+            Some(crate::DISPUTE_INITIATED)
         );
         assert_eq!(trade.dispute_by.as_deref(), Some(crate::DISPUTE_BY_BUYER));
-        assert_eq!(
-            engine.db.assigned_solver("trade").unwrap().as_deref(),
-            Some(pubkey.as_str())
-        );
-        let notes: Vec<_> = opened
-            .iter()
-            .filter_map(|item| match item {
-                Outbound::SolverNote(note) => Some(note),
-                Outbound::Reply { .. }
-                | Outbound::PublicOrder(_)
-                | Outbound::TradeRecord(_)
-                | Outbound::FiberNode(_) => None,
+        assert!(engine.db.assigned_solver("trade").unwrap().is_none());
+        assert!(trade.seal_challenge.is_none());
+        let question = |to: &str| {
+            opened.iter().find_map(|item| match item {
+                Outbound::Reply { to: dest, envelope }
+                    if dest == to && envelope.action == DISPUTED =>
+                {
+                    envelope.decode_payload::<crate::DisputedPayload>().ok()
+                }
+                _ => None,
             })
-            .collect();
-        assert_eq!(notes.len(), 2);
-        assert!(notes.iter().any(|note| {
-            note.to == "buyer"
-                && note.trade_id == "trade"
-                && note.text == crate::ASSISTANT_ASK_BUYER
-        }));
-        assert!(notes.iter().any(|note| {
-            note.to == "seller"
-                && note.trade_id == "trade"
-                && note.text == crate::ASSISTANT_ASK_SELLER
-        }));
-        let named = opened.iter().any(|item| match item {
-            Outbound::Reply { to, envelope } => {
-                to == "buyer"
-                    && envelope.action == DISPUTED
-                    && envelope
-                        .decode_payload::<crate::DisputedPayload>()
-                        .ok()
-                        .is_some_and(|payload| {
-                            payload.solver.as_deref() == Some(pubkey.as_str())
-                                && payload.status == crate::DISPUTE_IN_PROGRESS
-                        })
-            }
-            Outbound::SolverNote(_)
-            | Outbound::PublicOrder(_)
-            | Outbound::TradeRecord(_)
-            | Outbound::FiberNode(_) => false,
-        });
-        assert!(named);
+        };
+        let buyer = question("buyer").expect("buyer question");
+        let seller = question("seller").expect("seller question");
+        assert_eq!(buyer.question.as_deref(), Some(crate::ASSISTANT_ASK_BUYER));
+        assert_eq!(
+            seller.question.as_deref(),
+            Some(crate::ASSISTANT_ASK_SELLER)
+        );
+        assert!(buyer.solver.is_none());
+        assert!(buyer.seal_challenge.is_none());
+        assert!(seller.seal_challenge.is_none());
+        let notice = question("solver").expect("solver notice");
+        assert!(notice.question.is_none());
+        assert!(notice.seal_challenge.is_none());
 
+        let reader = Keys::generate();
+        engine
+            .db
+            .insert_solver(&reader.public_key().to_hex(), crate::SolverPermission::Read)
+            .unwrap();
+        let first = engine
+            .handle(
+                &reader.public_key().to_hex(),
+                Envelope::new(crate::TAKE_DISPUTE).with_trade("trade"),
+            )
+            .await
+            .unwrap();
+        let first_challenge = buyer_seal(&first);
         let refused = engine
             .handle(
-                &pubkey,
+                &reader.public_key().to_hex(),
                 Envelope::new(RESOLVE)
                     .with_trade("trade")
                     .with_payload(ResolvePayload {
                         winner: "seller".into(),
                         invoice: None,
+                        seal_challenge: None,
                     })
                     .unwrap(),
             )
             .await
             .unwrap();
         assert!(cant_do_reason(&refused).contains("read solver"));
-        assert_eq!(
-            engine
-                .db
-                .get_trade("trade")
-                .unwrap()
-                .unwrap()
-                .dispute_status
-                .as_deref(),
-            Some(crate::DISPUTE_IN_PROGRESS)
-        );
-
-        engine
-            .handle("solver", Envelope::new(crate::TAKE_DISPUTE).with_trade("trade"))
-            .await
-            .unwrap();
+        let taken = take_dispute(&engine).await;
+        let rotated = buyer_seal(&taken);
+        assert_ne!(first_challenge, rotated);
+        assert!(taken.iter().any(|item| match item {
+            Outbound::Reply { to, envelope } if to == "seller" && envelope.action == DISPUTED => {
+                envelope
+                    .decode_payload::<crate::DisputedPayload>()
+                    .ok()
+                    .is_some_and(|payload| payload.seal_challenge.is_none())
+            }
+            _ => false,
+        }));
         assert_eq!(
             engine.db.assigned_solver("trade").unwrap().as_deref(),
             Some("solver")
@@ -3163,7 +3150,8 @@ mod tests {
             .handle("buyer", Envelope::new(DISPUTE).with_trade("trade"))
             .await
             .unwrap();
-        take_dispute(&engine).await;
+        let taken = take_dispute(&engine).await;
+        let challenge = buyer_seal(&taken);
         engine
             .handle(
                 "buyer",
@@ -3185,6 +3173,7 @@ mod tests {
                     .with_payload(ResolvePayload {
                         winner: "fiat-owed".into(),
                         invoice: None,
+                        seal_challenge: Some(challenge),
                     })
                     .unwrap(),
             )
@@ -3224,6 +3213,7 @@ mod tests {
                     .with_payload(ResolvePayload {
                         winner: "seller".into(),
                         invoice: None,
+                        seal_challenge: None,
                     })
                     .unwrap(),
             )
@@ -3429,6 +3419,7 @@ mod tests {
                 .is_some_and(serde_json::Value::is_null)
         );
         let taken = take_dispute(&engine).await;
+        let challenge = buyer_seal(&taken);
         let buyer_payload = taken.iter().find_map(|item| match item {
             Outbound::Reply { to, envelope } if to == "buyer" && envelope.action == DISPUTED => {
                 envelope.payload.clone()
@@ -3442,6 +3433,22 @@ mod tests {
                 .and_then(|value| value.as_str()),
             Some("solver")
         );
+        assert!(
+            buyer_payload
+                .as_ref()
+                .and_then(|payload| payload.get("seal_challenge"))
+                .and_then(|value| value.as_str())
+                .is_some()
+        );
+        assert!(taken.iter().all(|item| {
+            match item {
+                Outbound::Reply { to, envelope } if to != "buyer" => envelope
+                    .decode_payload::<crate::DisputedPayload>()
+                    .ok()
+                    .is_none_or(|payload| payload.seal_challenge.is_none()),
+                _ => true,
+            }
+        }));
         let disputed = engine
             .handle(
                 "buyer",
@@ -3497,6 +3504,7 @@ mod tests {
                     .with_payload(ResolvePayload {
                         winner: "buyer".into(),
                         invoice: None,
+                        seal_challenge: Some(challenge.clone()),
                     })
                     .unwrap(),
             )
@@ -3507,6 +3515,14 @@ mod tests {
             .set_payout("trade", "buyer-invoice", None)
             .unwrap();
         assert!(cant_do_reason(&missing).contains("payout invoice"));
+        assert!(
+            !engine
+                .db
+                .get_trade("trade")
+                .unwrap()
+                .unwrap()
+                .chat_key_shared
+        );
         let sneaky = engine
             .handle(
                 "buyer",
@@ -3515,6 +3531,7 @@ mod tests {
                     .with_payload(ResolvePayload {
                         winner: "buyer".into(),
                         invoice: Some("evil".into()),
+                        seal_challenge: None,
                     })
                     .unwrap(),
             )
@@ -3539,6 +3556,7 @@ mod tests {
                     .with_payload(ResolvePayload {
                         winner: "seller".into(),
                         invoice: None,
+                        seal_challenge: None,
                     })
                     .unwrap(),
             )
@@ -3814,6 +3832,7 @@ mod tests {
                     .with_payload(ResolvePayload {
                         winner: "buyer".into(),
                         invoice: None,
+                        seal_challenge: None,
                     })
                     .unwrap(),
             )
@@ -3866,7 +3885,8 @@ mod tests {
             )
             .await
             .unwrap();
-        take_dispute(&engine).await;
+        let taken = take_dispute(&engine).await;
+        let challenge = buyer_seal(&taken);
         let refused = engine
             .handle(
                 "solver",
@@ -3875,6 +3895,7 @@ mod tests {
                     .with_payload(ResolvePayload {
                         winner: "buyer".into(),
                         invoice: None,
+                        seal_challenge: None,
                     })
                     .unwrap(),
             )
@@ -3934,12 +3955,61 @@ mod tests {
             _ => false,
         }));
         assert!(
-            engine
+            !engine
                 .db
                 .get_trade("trade")
                 .unwrap()
                 .unwrap()
                 .chat_key_shared
+        );
+        let wrong = engine
+            .handle(
+                "solver",
+                Envelope::new(RESOLVE)
+                    .with_trade("trade")
+                    .with_payload(ResolvePayload {
+                        winner: "buyer".into(),
+                        invoice: None,
+                        seal_challenge: Some("00".repeat(32)),
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(cant_do_reason(&wrong).contains("challenge"));
+        assert!(
+            !engine
+                .db
+                .get_trade("trade")
+                .unwrap()
+                .unwrap()
+                .chat_key_shared
+        );
+        let awarded = engine
+            .handle(
+                "solver",
+                Envelope::new(RESOLVE)
+                    .with_trade("trade")
+                    .with_payload(ResolvePayload {
+                        winner: "buyer".into(),
+                        invoice: None,
+                        seal_challenge: Some(challenge),
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(replies_contain(&awarded, RELEASING));
+        let stored = engine.db.get_trade("trade").unwrap().unwrap();
+        assert!(stored.chat_key_shared);
+        assert_eq!(stored.state, Phase::Releasing.as_str());
+        assert_eq!(
+            stored.dispute_status.as_deref(),
+            Some(crate::DISPUTE_AWARDED)
+        );
+        assert_eq!(
+            stored.resolution.as_deref(),
+            Some(crate::RESOLUTION_SOLVER_AWARD)
         );
     }
 
@@ -3981,6 +4051,7 @@ mod tests {
                     .with_payload(ResolvePayload {
                         winner: "buyer".into(),
                         invoice: None,
+                        seal_challenge: None,
                     })
                     .unwrap(),
             )
@@ -4009,7 +4080,8 @@ mod tests {
             .handle("buyer", Envelope::new(DISPUTE).with_trade("trade"))
             .await
             .unwrap();
-        take_dispute(&engine).await;
+        let taken = take_dispute(&engine).await;
+        let challenge = buyer_seal(&taken);
         engine
             .handle(
                 "buyer",
@@ -4042,6 +4114,7 @@ mod tests {
                     .with_payload(ResolvePayload {
                         winner: "fiat-owed".into(),
                         invoice: None,
+                        seal_challenge: Some(challenge),
                     })
                     .unwrap(),
             )
@@ -4563,6 +4636,7 @@ mod tests {
                     .with_payload(ResolvePayload {
                         winner: "buyer".into(),
                         invoice: Some("other payee=cc".into()),
+                        seal_challenge: None,
                     })
                     .unwrap(),
             )
@@ -5234,10 +5308,7 @@ mod tests {
         assert!(replies_contain(&canceled, CANCELED));
         let published = canceled.iter().find_map(|item| match item {
             Outbound::PublicOrder(order) => Some(order),
-            Outbound::Reply { .. }
-            | Outbound::TradeRecord(_)
-            | Outbound::FiberNode(_)
-            | Outbound::SolverNote(_) => None,
+            Outbound::Reply { .. } | Outbound::TradeRecord(_) | Outbound::FiberNode(_) => None,
         });
         assert_eq!(published.unwrap().status, "canceled");
         let reply = canceled.iter().find_map(|item| match item {
@@ -5251,10 +5322,7 @@ mod tests {
     fn reply_to(out: &[Outbound], to: &str, action: &str) -> bool {
         out.iter().any(|item| match item {
             Outbound::Reply { to: dest, envelope } => dest == to && envelope.action == action,
-            Outbound::PublicOrder(_)
-            | Outbound::TradeRecord(_)
-            | Outbound::FiberNode(_)
-            | Outbound::SolverNote(_) => false,
+            Outbound::PublicOrder(_) | Outbound::TradeRecord(_) | Outbound::FiberNode(_) => false,
         })
     }
 
@@ -5374,9 +5442,152 @@ mod tests {
             .handle("seller", Envelope::new(RELEASE).with_trade("trade"))
             .await
             .unwrap();
+        let released = engine.db.get_trade("trade").unwrap().unwrap();
+        assert_eq!(released.state, Phase::Releasing.as_str());
         assert_eq!(
-            engine.db.get_trade("trade").unwrap().unwrap().state,
-            Phase::Releasing.as_str()
+            released.dispute_status.as_deref(),
+            Some(crate::DISPUTE_RELEASED)
+        );
+        assert_eq!(
+            released.resolution.as_deref(),
+            Some(crate::RESOLUTION_SELLER_RELEASE)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_waiting_fiat_award_closes_only_after_the_payout_starts() {
+        let (engine, _) = fake_engine("Received");
+        engine.on_hold_status("trade").await.unwrap();
+        engine
+            .handle("buyer", Envelope::new(DISPUTE).with_trade("trade"))
+            .await
+            .unwrap();
+        let taken = take_dispute(&engine).await;
+        let challenge = buyer_seal(&taken);
+        engine
+            .handle(
+                "buyer",
+                Envelope::new(DISPUTE)
+                    .with_trade("trade")
+                    .with_payload(DisputePayload {
+                        invoice: None,
+                        solver_evidence: vec![sample_solver_evidence()],
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        engine.db.set_payout("trade", "", None).unwrap();
+        let missing = engine
+            .handle(
+                "solver",
+                Envelope::new(RESOLVE)
+                    .with_trade("trade")
+                    .with_payload(ResolvePayload {
+                        winner: "buyer".into(),
+                        invoice: None,
+                        seal_challenge: Some(challenge.clone()),
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(cant_do_reason(&missing).contains("payout invoice"));
+        let stuck = engine.db.get_trade("trade").unwrap().unwrap();
+        assert_eq!(stuck.state, Phase::WaitingFiat.as_str());
+        assert_eq!(
+            stuck.dispute_status.as_deref(),
+            Some(crate::DISPUTE_IN_PROGRESS)
+        );
+        assert!(!stuck.chat_key_shared);
+        engine
+            .db
+            .set_payout("trade", "buyer-invoice", None)
+            .unwrap();
+        let awarded = engine
+            .handle(
+                "solver",
+                Envelope::new(RESOLVE)
+                    .with_trade("trade")
+                    .with_payload(ResolvePayload {
+                        winner: "buyer".into(),
+                        invoice: None,
+                        seal_challenge: Some(challenge),
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(replies_contain(&awarded, RELEASING));
+        let stored = engine.db.get_trade("trade").unwrap().unwrap();
+        assert_eq!(stored.state, Phase::Releasing.as_str());
+        assert_eq!(
+            stored.dispute_status.as_deref(),
+            Some(crate::DISPUTE_AWARDED)
+        );
+        assert_eq!(
+            stored.resolution.as_deref(),
+            Some(crate::RESOLUTION_SOLVER_AWARD)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_seller_win_stands_as_fiat_owed() {
+        let (engine, _) = fake_engine("Received");
+        engine.on_hold_status("trade").await.unwrap();
+        engine
+            .handle(
+                "buyer",
+                Envelope::new(FIAT_SENT)
+                    .with_trade("trade")
+                    .with_payload(FiatSentPayload {
+                        invoice: String::new(),
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        engine
+            .handle("buyer", Envelope::new(DISPUTE).with_trade("trade"))
+            .await
+            .unwrap();
+        take_dispute(&engine).await;
+        engine
+            .db
+            .set_fiat_sent_at(
+                "trade",
+                unix_now() - crate::RELEASE_GRACE_SECS - crate::SOLVER_WINDOW_SECS - 1,
+            )
+            .unwrap();
+        let late = engine
+            .handle(
+                "solver",
+                Envelope::new(RESOLVE)
+                    .with_trade("trade")
+                    .with_payload(ResolvePayload {
+                        winner: "seller".into(),
+                        invoice: None,
+                        seal_challenge: None,
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let record = late.iter().find_map(|item| match item {
+            Outbound::TradeRecord(record) => Some(record.outcome.as_str()),
+            _ => None,
+        });
+        assert_eq!(record, Some(crate::OUTCOME_FIAT_OWED));
+        let stored = engine.db.get_trade("trade").unwrap().unwrap();
+        assert_eq!(stored.outcome.as_deref(), Some(crate::OUTCOME_FIAT_OWED));
+        assert_ne!(stored.outcome.as_deref(), Some(crate::OUTCOME_BUYER_UNPAID));
+        assert_eq!(
+            stored.dispute_status.as_deref(),
+            Some(crate::DISPUTE_FIAT_OWED)
+        );
+        assert_eq!(
+            stored.resolution.as_deref(),
+            Some(crate::RESOLUTION_FIAT_OWED)
         );
     }
 

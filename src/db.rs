@@ -11,7 +11,7 @@ const TRADE_COLUMNS: &str = "id, order_id, seller_nostr, seller_fiber, buyer_nos
      payout_payment_hash, hold_received_at, hold_created_at, buyer_fiber_addr, \
      hold_expires_at_ms, claim_margin_ms, final_tlc_expiry_delta_ms, fiat_acknowledged, \
      fiat_opened, fiat_sent_at, chat_key_shared, release_prompted, outcome, \
-     dispute_status, dispute_by, resolution";
+     dispute_status, dispute_by, resolution, seal_challenge";
 
 pub struct Db {
     conn: Mutex<Connection>,
@@ -174,6 +174,7 @@ impl Db {
         let _ = conn.execute("ALTER TABLE trades ADD COLUMN dispute_status TEXT", []);
         let _ = conn.execute("ALTER TABLE trades ADD COLUMN dispute_by TEXT", []);
         let _ = conn.execute("ALTER TABLE trades ADD COLUMN resolution TEXT", []);
+        let _ = conn.execute("ALTER TABLE trades ADD COLUMN seal_challenge TEXT", []);
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS solvers (
@@ -583,12 +584,12 @@ impl Db {
         Ok(())
     }
 
-    /// Sets `chat_key_shared` only when the buyer's sealed chat key is in `evidence`.
-    pub fn save_solver_evidence(&self, id: &str, evidence: &str, buyer_shared: bool) -> Result<()> {
+    /// Stores the ciphertext. The chat is shared only when resolve echoes the challenge.
+    pub fn save_solver_evidence(&self, id: &str, evidence: &str) -> Result<()> {
         let conn = self.conn.lock().expect("db");
         let updated = conn.execute(
-            "UPDATE trades SET solver_evidence = ?1, chat_key_shared = ?2, evidence_pending = 1 WHERE id = ?3",
-            params![evidence, i64::from(buyer_shared), id],
+            "UPDATE trades SET solver_evidence = ?1, evidence_pending = 1 WHERE id = ?2",
+            params![evidence, id],
         )?;
         if updated != 1 {
             bail!("trade {id} not found");
@@ -723,6 +724,30 @@ impl Db {
         Ok(value.flatten())
     }
 
+    pub fn set_chat_key_shared(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db");
+        let updated = conn.execute(
+            "UPDATE trades SET chat_key_shared = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        if updated != 1 {
+            bail!("trade {id} not found");
+        }
+        Ok(())
+    }
+
+    pub fn set_seal_challenge(&self, id: &str, challenge: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db");
+        let updated = conn.execute(
+            "UPDATE trades SET seal_challenge = ?1 WHERE id = ?2",
+            params![challenge, id],
+        )?;
+        if updated != 1 {
+            bail!("trade {id} not found");
+        }
+        Ok(())
+    }
+
     pub fn set_assigned_solver(&self, id: &str, solver: &str) -> Result<()> {
         let conn = self.conn.lock().expect("db");
         let updated = conn.execute(
@@ -802,7 +827,8 @@ impl Db {
     pub fn release_assigned_solver(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().expect("db");
         let updated = conn.execute(
-            "UPDATE trades SET assigned_solver = NULL, solver_evidence = NULL, chat_key_shared = 0, evidence_pending = 0,
+            "UPDATE trades SET assigned_solver = NULL, solver_evidence = NULL, chat_key_shared = 0,
+                evidence_pending = 0, seal_challenge = NULL,
                 dispute_status = CASE WHEN dispute_status = ?2 THEN ?3 ELSE dispute_status END
              WHERE id = ?1",
             params![id, crate::DISPUTE_IN_PROGRESS, crate::DISPUTE_INITIATED],
@@ -817,7 +843,7 @@ impl Db {
     pub fn clear_solver_evidence(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().expect("db");
         let updated = conn.execute(
-            "UPDATE trades SET solver_evidence = NULL, chat_key_shared = 0, evidence_pending = 0 WHERE id = ?1",
+            "UPDATE trades SET solver_evidence = NULL, chat_key_shared = 0, evidence_pending = 0, seal_challenge = NULL WHERE id = ?1",
             params![id],
         )?;
         if updated != 1 {
@@ -1295,6 +1321,7 @@ fn row_to_trade(row: &rusqlite::Row<'_>) -> rusqlite::Result<Trade> {
         dispute_status: row.get(25)?,
         dispute_by: row.get(26)?,
         resolution: row.get(27)?,
+        seal_challenge: row.get(28)?,
     })
 }
 
@@ -1350,6 +1377,7 @@ mod tests {
             dispute_status: None,
             dispute_by: None,
             resolution: None,
+            seal_challenge: None,
         }
     }
 
@@ -1527,9 +1555,10 @@ mod tests {
         trade.state = Phase::FiatSent.as_str().into();
         trade.fiat_sent_at = Some(1_700_000_000);
         db.insert_trade(&trade).unwrap();
-        assert!(db
-            .set_outcome_once("trade", "unresolved", "fiat-owed")
-            .unwrap());
+        assert!(
+            db.set_outcome_once("trade", "unresolved", "fiat-owed")
+                .unwrap()
+        );
         let now = 1_700_000_000 + 60;
         assert!(!db.begin_release("trade", now).unwrap());
         let stored = db.get_trade("trade").unwrap().unwrap();

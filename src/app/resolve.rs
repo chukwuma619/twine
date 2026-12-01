@@ -1,5 +1,7 @@
+use crate::app::dispute::require_chat_seal;
 use crate::engine::{
-    Engine, RECORD_ALREADY, WINDOW_ENDED, cant_do, party_replies, release_refusal,
+    Engine, RECORD_ALREADY, WINDOW_ENDED, cant_do, fiat_owed_timeout, party_replies,
+    release_refusal,
 };
 use crate::fiber::FiberRpc;
 use crate::types::Outbound;
@@ -39,6 +41,22 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
     };
     let actor = engine.trade_actor(&trade, sender);
     let phase = trade.phase()?;
+    // After the solver window, the buyer's fiat report stands. The named winner
+    // cannot turn it into buyer-unpaid or start a payout.
+    if fiat_owed_timeout(&trade, unix_now()) {
+        if actor != Actor::Solver {
+            return Ok(vec![cant_do(
+                sender,
+                Some(trade_id),
+                "only the solver can resolve a dispute",
+            )]);
+        }
+        let outbound = engine.publish_fiat_owed_if_due(&trade)?;
+        if outbound.is_empty() {
+            return Ok(vec![cant_do(sender, Some(trade_id), RECORD_ALREADY)]);
+        }
+        return Ok(outbound);
+    }
     let open = trade.dispute_open();
     let assigned = engine.db.assigned_solver(&trade.id)?;
     let holder_permission = match assigned.as_deref() {
@@ -89,7 +107,9 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
         }
         return match winner {
             Winner::Seller => engine.record_buyer_unpaid(&trade).await,
-            Winner::Buyer | Winner::FiatOwed => engine.record_fiat_owed(&trade, sender).await,
+            Winner::Buyer | Winner::FiatOwed => {
+                sealed_fiat_owed(engine, sender, &trade, payload.seal_challenge.as_deref()).await
+            }
         };
     }
     if payload
@@ -107,19 +127,32 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
         .payout_invoice
         .as_deref()
         .is_some_and(|invoice| !invoice.trim().is_empty());
-    match apply_resolve(open, actor, winner, has_invoice, trade.chat_key_shared) {
+    let chat_shared = if actor == Actor::Solver
+        && matches!(winner, Winner::Buyer | Winner::FiatOwed)
+    {
+        if let Some(reason) = require_chat_seal(engine, &trade, payload.seal_challenge.as_deref())?
+        {
+            return Ok(vec![cant_do(sender, Some(trade_id), reason)]);
+        }
+        true
+    } else {
+        trade.chat_key_shared
+    };
+    match apply_resolve(open, actor, winner, has_invoice, chat_shared) {
         crate::Decision::Ok(Phase::Refunding) => match winner {
             Winner::Seller => engine.record_buyer_unpaid(&trade).await,
-            Winner::Buyer | Winner::FiatOwed => engine.record_fiat_owed(&trade, sender).await,
+            Winner::Buyer | Winner::FiatOwed => {
+                sealed_fiat_owed(engine, sender, &trade, payload.seal_challenge.as_deref()).await
+            }
         },
-        crate::Decision::Ok(Phase::Releasing) => {
-            engine.db.close_dispute(
-                &trade.id,
-                crate::DISPUTE_AWARDED,
-                crate::RESOLUTION_SOLVER_AWARD,
-            )?;
-            match engine.start_release(&trade.id)? {
+        crate::Decision::Ok(Phase::Releasing) => match engine.start_release(&trade.id)? {
             Ok(()) => {
+                engine.db.set_chat_key_shared(&trade.id)?;
+                engine.db.close_dispute(
+                    &trade.id,
+                    crate::DISPUTE_AWARDED,
+                    crate::RESOLUTION_SOLVER_AWARD,
+                )?;
                 engine.watch(&trade.id)?;
                 Ok(party_replies(
                     &trade,
@@ -127,10 +160,38 @@ pub(crate) async fn on_resolve<F: FiberRpc + 'static>(
                 ))
             }
             Err(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
-            }
-        }
-        crate::Decision::Ok(_) => Ok(Vec::new()),
+        },
+        crate::Decision::Ok(phase) => match phase {
+            Phase::Pending
+            | Phase::WaitingInvoice
+            | Phase::WaitingHold
+            | Phase::AwaitingRoute
+            | Phase::WaitingFiat
+            | Phase::FiatSent
+            | Phase::Releasing
+            | Phase::AwaitingInvoice
+            | Phase::Refunding
+            | Phase::Settled
+            | Phase::Canceled
+            | Phase::Expired => Ok(Vec::new()),
+        },
         crate::Decision::Reject(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
         crate::Decision::NoOp => Ok(Vec::new()),
     }
+}
+
+async fn sealed_fiat_owed<F: FiberRpc + 'static>(
+    engine: &Engine<F>,
+    sender: &str,
+    trade: &crate::Trade,
+    offered: Option<&str>,
+) -> Result<Vec<Outbound>> {
+    if let Some(reason) = require_chat_seal(engine, trade, offered)? {
+        return Ok(vec![cant_do(sender, Some(trade.id.clone()), reason)]);
+    }
+    engine.db.set_chat_key_shared(&trade.id)?;
+    let Some(trade) = engine.db.get_trade(&trade.id)? else {
+        anyhow::bail!("trade {} not found", trade.id);
+    };
+    engine.record_fiat_owed(&trade, sender).await
 }

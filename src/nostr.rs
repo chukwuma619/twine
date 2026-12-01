@@ -196,21 +196,9 @@ fn seal_reply(keys: &Keys, recipient: PublicKey, envelope: &Envelope) -> Result<
     Ok(GiftWrapBuilder::new(recipient, rumor).finalize(keys)?)
 }
 
-pub async fn publish_outbounds(
-    client: &Client,
-    keys: &Keys,
-    assistant: Option<&Keys>,
-    outbound: &[Outbound],
-) -> Result<()> {
+pub async fn publish_outbounds(client: &Client, keys: &Keys, outbound: &[Outbound]) -> Result<()> {
     for item in outbound {
         match item {
-            Outbound::SolverNote(note) => {
-                let Some(assistant) = assistant else {
-                    bail!("assistant key is required to send a solver note");
-                };
-                let event = solver_note_event(assistant, note)?;
-                publish_event(client, &event).await?;
-            }
             Outbound::Reply { to, envelope } => {
                 let recipient = PublicKey::parse(to)?;
                 let event = seal_reply(keys, recipient, envelope)?;
@@ -236,28 +224,6 @@ pub async fn publish_outbounds(
         }
     }
     Ok(())
-}
-
-fn solver_note_event(assistant: &Keys, note: &crate::SolverNote) -> Result<Event> {
-    let recipient = PublicKey::parse(&note.to)?;
-    let plaintext = serde_json::json!({
-        "v": 1,
-        "trade_id": note.trade_id,
-        "type": "text",
-        "channel": "solver",
-        "text": note.text,
-    });
-    let ciphertext = nostr::nips::nip44::encrypt(
-        assistant.secret_key(),
-        &recipient,
-        plaintext.to_string(),
-        nostr::nips::nip44::Version::V2,
-    )
-    .map_err(|error| anyhow::anyhow!("solver note: {error}"))?;
-    Ok(EventBuilder::new(Kind::from(crate::KIND_SOLVER_CHAT), ciphertext)
-        .tag(Tag::public_key(recipient))
-        .tag(Tag::hashtag(&note.trade_id))
-        .finalize(assistant)?)
 }
 
 pub fn trade_record_event(keys: &Keys, record: &TradeRecord) -> Result<Event> {
