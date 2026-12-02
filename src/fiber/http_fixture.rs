@@ -186,6 +186,9 @@ fn dispatch(request: &Value) -> Value {
                 rpc_ok(payment_result("Success", Some(PREIMAGE)))
             }
         }
+        "parse_invoice" => rpc_ok(json!({
+            "invoice": invoice_object(),
+        })),
         "node_info" => rpc_ok(json!({
             "version": "0.10.1",
             "commit_hash": "fixture",
@@ -260,7 +263,7 @@ async fn recorded_fnn_replies_drive_the_http_client() {
     assert_eq!(info.addresses, vec!["/ip4/203.0.113.10/tcp/8228/p2p/QmHub"]);
 
     let seen = fixture.seen();
-    assert_eq!(seen.len(), 5);
+    assert_eq!(seen.len(), 7);
     assert_envelope(&seen[0], "new_invoice");
     let hold = &seen[0].body["params"][0];
     assert_eq!(hold["amount"], "0x5f5e100");
@@ -274,35 +277,42 @@ async fn recorded_fnn_replies_drive_the_http_client() {
     assert_envelope(&seen[1], "get_invoice");
     assert_eq!(seen[1].body["params"][0]["payment_hash"], PAYMENT_HASH);
 
-    assert_envelope(&seen[2], "send_payment");
-    let dry_run = &seen[2].body["params"][0];
+    assert_envelope(&seen[2], "parse_invoice");
+    assert_envelope(&seen[3], "send_payment");
+    let dry_run = &seen[3].body["params"][0];
     assert_eq!(dry_run["dry_run"], true);
     assert_eq!(dry_run["invoice"], "fibt1qqbuyer");
     assert_eq!(dry_run["tlc_expiry_limit"], "0xea60");
     assert_eq!(dry_run["max_fee_rate"], "0x5");
+    assert_eq!(dry_run["max_fee_amount"], "0x7a120");
     assert!(dry_run.get("keysend").is_none());
     assert!(dry_run.get("payment_hash").is_none());
 
-    assert_envelope(&seen[3], "send_payment");
-    let send = &seen[3].body["params"][0];
+    assert_envelope(&seen[4], "parse_invoice");
+    assert_envelope(&seen[5], "send_payment");
+    let send = &seen[5].body["params"][0];
     assert!(send.get("dry_run").is_none());
     assert_eq!(send["invoice"], "fibt1qqbuyer");
+    assert_eq!(send["max_fee_amount"], "0x7a120");
 
-    assert_envelope(&seen[4], "node_info");
-    assert_eq!(seen[4].body["params"], json!([]));
+    assert_envelope(&seen[6], "node_info");
+    assert_eq!(seen[6].body["params"], json!([]));
 }
 
 #[tokio::test]
 async fn a_missing_route_comes_back_as_an_rpc_error() {
-    let fixture = Fixture::serve(|_| {
-        json!({
+    let fixture = Fixture::serve(|request| match request["method"].as_str().unwrap_or("") {
+        "parse_invoice" => rpc_ok(json!({
+            "invoice": invoice_object(),
+        })),
+        _ => json!({
             "jsonrpc": "2.0",
             "id": 1,
             "error": {
                 "code": -32603,
                 "message": "Build payment route error: Failed to build route, PathFind error: no path found"
             }
-        })
+        }),
     });
     let error = fixture
         .fiber()
@@ -311,9 +321,10 @@ async fn a_missing_route_comes_back_as_an_rpc_error() {
         .unwrap_err();
     assert!(route_not_ready(&error));
     let seen = fixture.seen();
-    assert_eq!(seen.len(), 1);
-    assert_envelope(&seen[0], "send_payment");
-    assert_eq!(seen[0].body["params"][0]["dry_run"], true);
+    assert_eq!(seen.len(), 2);
+    assert_envelope(&seen[0], "parse_invoice");
+    assert_envelope(&seen[1], "send_payment");
+    assert_eq!(seen[1].body["params"][0]["dry_run"], true);
 }
 
 #[tokio::test]
@@ -370,10 +381,12 @@ async fn trampoline_fee_cap_uses_the_fiber_amount() {
     assert_envelope(&seen[0], "parse_invoice");
     assert_envelope(&seen[1], "send_payment");
     let params = &seen[1].body["params"][0];
-    let capped = super::payment::send_payment_params(&invoice, 60_000, false, Some(fiber_amount))
-        .expect("cap");
-    let hrp = super::payment::send_payment_params(&invoice, 60_000, false, Some(10_000_000_000))
-        .expect("hrp cap");
+    let capped =
+        super::payment::send_payment_params(&invoice, 60_000, false, Some(fiber_amount), true)
+            .expect("cap");
+    let hrp =
+        super::payment::send_payment_params(&invoice, 60_000, false, Some(10_000_000_000), true)
+            .expect("hrp cap");
     assert_eq!(params["max_fee_amount"], capped["max_fee_amount"]);
     assert_eq!(params["max_fee_rate"], capped["max_fee_rate"]);
     assert_ne!(params["max_fee_amount"], hrp["max_fee_amount"]);

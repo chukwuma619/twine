@@ -45,6 +45,8 @@ pub struct Engine<F> {
     pub(crate) fiber: Arc<F>,
     pub(crate) admin: Option<String>,
     pub(crate) daemon_pubkey: Option<String>,
+    /// Percent of the trade the hub collects.
+    pub(crate) coordinator: u64,
     polls: Arc<Mutex<Option<PollHub>>>,
 }
 
@@ -55,6 +57,7 @@ impl<F> Clone for Engine<F> {
             fiber: self.fiber.clone(),
             admin: self.admin.clone(),
             daemon_pubkey: self.daemon_pubkey.clone(),
+            coordinator: self.coordinator,
             polls: self.polls.clone(),
         }
     }
@@ -91,6 +94,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 pubkey,
                 solvers: self.db.list_solvers()?,
                 addresses: self.db.fiber_addresses()?,
+                coordinator: self.coordinator,
             },
         )))
     }
@@ -100,12 +104,21 @@ impl<F: FiberRpc + 'static> Engine<F> {
         self.daemon_pubkey = daemon_pubkey;
     }
 
+    pub fn set_coordinator(&mut self, coordinator: u64) {
+        self.coordinator = coordinator;
+    }
+
+    pub fn coordinator(&self) -> u64 {
+        self.coordinator
+    }
+
     pub fn new(db: Arc<Db>, fiber: Arc<F>) -> Self {
         Self {
             db,
             fiber,
             admin: None,
             daemon_pubkey: None,
+            coordinator: 0,
             polls: Arc::new(Mutex::new(None)),
         }
     }

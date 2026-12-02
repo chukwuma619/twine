@@ -10,7 +10,7 @@ const TRADE_COLUMNS: &str = "id, order_id, seller_nostr, seller_fiber, buyer_nos
      payout_payment_hash, hold_received_at, hold_created_at, buyer_fiber_addr, \
      hold_expires_at_ms, claim_margin_ms, final_tlc_expiry_delta_ms, fiat_acknowledged, \
      fiat_opened, fiat_sent_at, chat_key_shared, release_prompted, outcome, \
-     dispute_status, dispute_by, resolution, seal_challenge";
+     dispute_status, dispute_by, resolution, seal_challenge, coordinator";
 
 impl Db {
     /// Debit the order and insert the trade. The hold hash may still be empty.
@@ -46,8 +46,9 @@ impl Db {
                 id, order_id, seller_nostr, seller_fiber, buyer_nostr, buyer_fiber,
                 fiat_amount, shannons, state, hold_payment_hash, hold_invoice,
                 payout_invoice, payout_payment_hash, hold_received_at, hold_created_at,
-                buyer_fiber_addr, hold_expires_at_ms, claim_margin_ms, final_tlc_expiry_delta_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                buyer_fiber_addr, hold_expires_at_ms, claim_margin_ms, final_tlc_expiry_delta_ms,
+                coordinator
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 trade.id,
                 trade.order_id,
@@ -76,6 +77,7 @@ impl Db {
                     .map(i64::try_from)
                     .transpose()
                     .context("final tlc expiry delta does not fit sqlite")?,
+                i64::try_from(trade.coordinator).context("coordinator does not fit sqlite")?,
             ],
         )?;
         tx.commit()?;
@@ -174,8 +176,9 @@ impl Db {
                 id, order_id, seller_nostr, seller_fiber, buyer_nostr, buyer_fiber,
                 fiat_amount, shannons, state, hold_payment_hash, hold_invoice,
                 payout_invoice, payout_payment_hash, hold_received_at, hold_created_at,
-                buyer_fiber_addr, hold_expires_at_ms, claim_margin_ms, final_tlc_expiry_delta_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                buyer_fiber_addr, hold_expires_at_ms, claim_margin_ms, final_tlc_expiry_delta_ms,
+                coordinator
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 trade.id,
                 trade.order_id,
@@ -204,6 +207,7 @@ impl Db {
                     .map(i64::try_from)
                     .transpose()
                     .context("final tlc expiry delta does not fit sqlite")?,
+                i64::try_from(trade.coordinator).context("coordinator does not fit sqlite")?,
             ],
         )?;
         Ok(())
@@ -757,5 +761,22 @@ fn row_to_trade(row: &rusqlite::Row<'_>) -> rusqlite::Result<Trade> {
         dispute_by: row.get(26)?,
         resolution: row.get(27)?,
         seal_challenge: row.get(28)?,
+        coordinator: read_u64(row.get(29)?, 29)?,
     })
+}
+
+#[cfg(test)]
+impl Db {
+    pub fn set_trade_coordinator(&self, id: &str, coordinator: u64) -> Result<()> {
+        let conn = self.conn.lock().expect("db");
+        let value = i64::try_from(coordinator).context("coordinator does not fit sqlite")?;
+        let updated = conn.execute(
+            "UPDATE trades SET coordinator = ?1 WHERE id = ?2",
+            params![value, id],
+        )?;
+        if updated != 1 {
+            bail!("trade {id} not found");
+        }
+        Ok(())
+    }
 }

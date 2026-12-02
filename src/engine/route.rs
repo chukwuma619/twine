@@ -12,7 +12,7 @@ use crate::types::{
 };
 use crate::types::{Order, Trade};
 use crate::util::{
-    PayoutBudget, hold_lock_shannons, hold_secs_for_payout, invoice_payable_through,
+    PayoutBudget, hold_amounts, hold_secs_for_payout, invoice_payable_through,
     payout_invoice_must_last_secs, unix_now, unix_now_ms,
 };
 use anyhow::{Result, bail};
@@ -325,8 +325,12 @@ impl<F: FiberRpc + 'static> Engine<F> {
             Ok(parsed) => parsed,
             Err(error) => return Ok(Err(format!("payout invoice rejected: {error}"))),
         };
-        if let Err(reason) = payout_invoice_ok(&parsed, self.fiber.currency(), trade.shannons) {
-            return Ok(Err(reason.into()));
+        let expected = match crate::util::invoice_shannons(trade.shannons, trade.coordinator) {
+            Ok(amount) => amount,
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        if let Err(reason) = payout_invoice_ok(&parsed, self.fiber.currency(), expected) {
+            return Ok(Err(reason));
         }
         if self.db.hold_hash_used(&parsed.payment_hash, &trade.id)? {
             return Ok(Err("this payout hash was already used".into()));
@@ -356,11 +360,11 @@ impl<F: FiberRpc + 'static> Engine<F> {
             )));
         }
         let via_trampoline = crate::fiber::decode_hinted_invoice(invoice).is_ok();
-        let lock = match hold_lock_shannons(trade.shannons, via_trampoline) {
-            Ok(lock) => lock,
+        let amounts = match hold_amounts(trade.shannons, via_trampoline, trade.coordinator) {
+            Ok(amounts) => amounts,
             Err(error) => return Ok(Err(error.to_string())),
         };
-        let budget = lock - trade.shannons;
+        let lock = amounts.lock_shannons;
         let created = match self
             .fiber
             .new_hold_invoice(
@@ -399,8 +403,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
             created.invoice,
             created_at,
             hold_secs,
-            lock,
-            budget,
+            amounts,
         )?))
     }
 
@@ -431,8 +434,12 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 "this invoice uses a different hash algorithm than the hold".into(),
             ));
         }
-        if let Err(reason) = payout_invoice_ok(&parsed, self.fiber.currency(), trade.shannons) {
-            return Ok(Err(reason.into()));
+        let expected = match crate::util::invoice_shannons(trade.shannons, trade.coordinator) {
+            Ok(amount) => amount,
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        if let Err(reason) = payout_invoice_ok(&parsed, self.fiber.currency(), expected) {
+            return Ok(Err(reason));
         }
         if let Some(current) = trade
             .payout_invoice

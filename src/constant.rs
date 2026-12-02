@@ -75,6 +75,14 @@ pub const MAX_FEE_RATE: u64 = 5;
 /// Trampoline payouts use a higher `max_fee_rate` and matching `max_fee_amount`.
 pub const TRAMPOLINE_MAX_FEE_RATE: u64 = 20;
 
+/// Highest `TWINE_COORDINATOR_FEE` the daemon will start with, as a percent.
+pub const MAX_COORDINATOR: u64 = 10;
+
+/// Smallest post or take, in CKB.
+pub const MIN_TRADE_CKB: u128 = 100;
+
+pub const MIN_TRADE_SHANNONS: u128 = MIN_TRADE_CKB * SHANNONS_PER_CKB;
+
 pub const TESTNET_INVOICE_CURRENCY: &str = "Fibt";
 
 pub const MAINNET_INVOICE_CURRENCY: &str = "Fibb";

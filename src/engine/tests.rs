@@ -267,7 +267,7 @@ fn fake_engine(status: &str) -> (Engine<FakeFiber>, Arc<FakeFiber>) {
         maker_nostr: "seller".into(),
         maker_fiber: "fiber-seller".into(),
         available_shannons: 1_000_000_000,
-        fiat_currency: "NGN".into(),
+        fiat_currency: "USD".into(),
         price_per_ckb: "1000".into(),
         min: "1000".into(),
         max: "10000".into(),
@@ -307,6 +307,7 @@ fn fake_engine(status: &str) -> (Engine<FakeFiber>, Arc<FakeFiber>) {
         dispute_by: None,
         resolution: None,
         seal_challenge: None,
+        coordinator: 0,
     })
     .unwrap();
     db.insert_solver("solver", crate::types::SolverPermission::ReadWrite)
@@ -649,7 +650,7 @@ async fn fiat_window_refunds_without_revealing_preimage() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(details.fiat_currency, "NGN");
+    assert_eq!(details.fiat_currency, "USD");
     assert_eq!(details.reference, "trade");
     assert_eq!(details.seller_nostr, "seller");
     assert_eq!(details.buyer_nostr, "buyer");
@@ -1125,7 +1126,7 @@ async fn solver_fiat_owed_refunds_and_records_the_fiat() {
     let record = record.expect("fiat-owed record");
     assert_eq!(record.outcome, "fiat-owed");
     assert_eq!(record.seller_nostr, "seller");
-    assert_eq!(record.fiat_currency, "NGN");
+    assert_eq!(record.fiat_currency, "USD");
     let reason = resolved.iter().find_map(|item| match item {
         Outbound::Reply { envelope, .. } if envelope.action == REFUNDING => {
             let payload: NewInvoicePayload = envelope.decode_payload().unwrap();
@@ -2367,7 +2368,7 @@ fn payout_invoice_must_match_the_trade() {
     };
     assert_eq!(
         payout_invoice_ok(&udt, "Fibt", 10),
-        Err("payout invoice is a UDT invoice, not CKB")
+        Err("payout invoice is a UDT invoice, not CKB".into())
     );
 }
 
@@ -2491,12 +2492,53 @@ async fn fiber_default_final_delta_fits_the_hold() {
         })
         .unwrap();
     assert_eq!(pay.amount_shannons, "100000000");
+    assert_eq!(pay.invoice_shannons, "100000000");
     assert_eq!(pay.lock_shannons, "100500000");
     assert_eq!(pay.routing_budget_shannons, "500000");
+    assert_eq!(pay.fee_shannons, "0");
+    assert_eq!(pay.buyer_fee_shannons, "0");
+    assert_eq!(pay.seller_fee_shannons, "0");
     assert_eq!(
         engine.db.get_trade("trade").unwrap().unwrap().state,
         Phase::WaitingHold.as_str()
     );
+}
+
+#[tokio::test]
+async fn a_desk_fee_is_locked_beside_the_routing_budget() {
+    let (mut engine, fiber) = fake_engine("Open");
+    engine.db.set_trade_coordinator("trade", 1).unwrap();
+    engine.coordinator = 10;
+    engine
+        .db
+        .set_trade_state("trade", Phase::WaitingInvoice.as_str())
+        .unwrap();
+    *fiber.final_delta_ms.lock().unwrap() = crate::constant::DEFAULT_FINAL_TLC_EXPIRY_DELTA_MS;
+    *fiber.expires_at_ms.lock().unwrap() = None;
+    *fiber.parsed_amount.lock().unwrap() = 99_500_000;
+    let trade = engine.db.get_trade("trade").unwrap().unwrap();
+    let outbound = engine
+        .bind_buyer_hold(&trade, "buyer-invoice")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*fiber.hold_amount.lock().unwrap(), 100_997_500);
+    let pay: PayInvoicePayload = outbound
+        .iter()
+        .find_map(|item| match item {
+            Outbound::Reply { envelope, .. } if envelope.action == PAY_INVOICE => {
+                Some(envelope.decode_payload().unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(pay.amount_shannons, "100000000");
+    assert_eq!(pay.invoice_shannons, "99500000");
+    assert_eq!(pay.buyer_fee_shannons, "500000");
+    assert_eq!(pay.seller_fee_shannons, "500000");
+    assert_eq!(pay.lock_shannons, "100997500");
+    assert_eq!(pay.routing_budget_shannons, "497500");
+    assert_eq!(pay.fee_shannons, "1000000");
 }
 
 #[tokio::test]
@@ -2555,7 +2597,7 @@ async fn the_solver_cannot_post_take_or_replace_the_invoice() {
                 .with_payload(NewOrderPayload {
                     side: "sell".into(),
                     available_ckb: "10".into(),
-                    fiat_currency: "NGN".into(),
+                    fiat_currency: "USD".into(),
                     price_per_ckb: "1000".into(),
                     min: "1000".into(),
                     max: "10000".into(),
@@ -2641,7 +2683,7 @@ async fn an_open_hold_without_a_preimage_still_boots() {
 
 #[tokio::test]
 async fn the_buyer_buys_the_sellers_offer() {
-    let fiber = Arc::new(FakeFiber::new("Open", 100_000_000));
+    let fiber = Arc::new(FakeFiber::new("Open", 10_000_000_000));
     let engine = Engine::new(Arc::new(Db::open_in_memory().unwrap()), fiber.clone());
     let posted = engine
         .handle(
@@ -2649,11 +2691,11 @@ async fn the_buyer_buys_the_sellers_offer() {
             Envelope::new(NEW_ORDER)
                 .with_payload(NewOrderPayload {
                     side: "sell".into(),
-                    available_ckb: "10".into(),
-                    fiat_currency: "NGN".into(),
+                    available_ckb: "100".into(),
+                    fiat_currency: "USD".into(),
                     price_per_ckb: "1000".into(),
-                    min: "1000".into(),
-                    max: "10000".into(),
+                    min: "100000".into(),
+                    max: "100000".into(),
                     payment_method: "Bank transfer".into(),
                 })
                 .unwrap(),
@@ -2671,7 +2713,7 @@ async fn the_buyer_buys_the_sellers_offer() {
     assert!(!published.contains("0123456789"));
     assert!(published.contains("Bank transfer"));
     assert_eq!(public.payment_method, "Bank transfer");
-    assert_eq!(public.fiat_currency, "NGN");
+    assert_eq!(public.fiat_currency, "USD");
     let order_id = public.order_id.clone();
 
     let own = engine
@@ -2680,7 +2722,7 @@ async fn the_buyer_buys_the_sellers_offer() {
             Envelope::new(TAKE)
                 .with_payload(TakePayload {
                     order_id: order_id.clone(),
-                    fiat_amount: "1000".into(),
+                    fiat_amount: "100000".into(),
                     invoice: None,
                 })
                 .unwrap(),
@@ -2695,7 +2737,7 @@ async fn the_buyer_buys_the_sellers_offer() {
             Envelope::new(TAKE)
                 .with_payload(TakePayload {
                     order_id,
-                    fiat_amount: "1000".into(),
+                    fiat_amount: "100000".into(),
                     invoice: Some("buyer-invoice".into()),
                 })
                 .unwrap(),
@@ -2727,7 +2769,7 @@ async fn the_buyer_buys_the_sellers_offer() {
         })
         .unwrap();
     assert_eq!(details.reference, trade_id);
-    assert_eq!(details.fiat_currency, "NGN");
+    assert_eq!(details.fiat_currency, "USD");
     assert_eq!(details.seller_nostr, "seller");
     assert_eq!(details.buyer_nostr, "buyer");
     assert_eq!(details.payment_method, "Bank transfer");
@@ -2791,7 +2833,8 @@ async fn releasing_payout(engine: &Engine<FakeFiber>, fiber: &FakeFiber) {
 
 #[tokio::test]
 async fn payout_pays_the_invoice() {
-    let (engine, fiber) = fake_engine("Received");
+    let (mut engine, fiber) = fake_engine("Received");
+    engine.coordinator = 10;
     releasing_payout(&engine, &fiber).await;
     let settled = engine.on_payout_status("trade").await.unwrap();
     assert!(replies_contain(&settled, SETTLED));
@@ -3175,7 +3218,7 @@ async fn a_post_must_be_sell() {
                 .with_payload(NewOrderPayload {
                     side: "swap".into(),
                     available_ckb: "10".into(),
-                    fiat_currency: "NGN".into(),
+                    fiat_currency: "USD".into(),
                     price_per_ckb: "1000".into(),
                     min: "1000".into(),
                     max: "10000".into(),
@@ -3199,7 +3242,7 @@ async fn a_post_needs_a_payment_method() {
                 .with_payload(NewOrderPayload {
                     side: "sell".into(),
                     available_ckb: "10".into(),
-                    fiat_currency: "NGN".into(),
+                    fiat_currency: "USD".into(),
                     price_per_ckb: "1000".into(),
                     min: "1000".into(),
                     max: "10000".into(),
@@ -3223,11 +3266,11 @@ async fn only_the_poster_can_cancel_an_open_post() {
             Envelope::new(NEW_ORDER)
                 .with_payload(NewOrderPayload {
                     side: "sell".into(),
-                    available_ckb: "10".into(),
+                    available_ckb: "100".into(),
                     fiat_currency: "USD".into(),
                     price_per_ckb: "1000".into(),
-                    min: "1000".into(),
-                    max: "10000".into(),
+                    min: "100000".into(),
+                    max: "100000".into(),
                     payment_method: "Bank transfer".into(),
                 })
                 .unwrap(),
@@ -3290,7 +3333,7 @@ async fn take_creates_hold_and_registers_preimage() {
     let order_id = open_order(&ctx.engine, "seller").await;
     let (trade_id, invoice, amount) = take(&ctx, "buyer", &order_id).await;
     assert!(!invoice.is_empty());
-    assert_eq!(amount, "100000000");
+    assert_eq!(amount, "10000000000");
     let trade = ctx.engine.db.get_trade(&trade_id).unwrap().unwrap();
     let hash = trade.hold_payment_hash.unwrap();
     assert!(ctx.engine.db.get_preimage(&hash).unwrap().is_none());
@@ -3306,7 +3349,7 @@ async fn pay_invoice_never_includes_preimage() {
     let payout_node = ctx.buyer.as_ref().unwrap_or(&ctx.fiber);
     let payout = payout_node
         .new_payout_invoice(
-            100_000_000,
+            10_000_000_000,
             "twine payout",
             crate::constant::MIN_TLC_EXPIRY_LIMIT_MS,
         )
@@ -3319,7 +3362,7 @@ async fn pay_invoice_never_includes_preimage() {
             Envelope::new(TAKE)
                 .with_payload(TakePayload {
                     order_id,
-                    fiat_amount: "1000".into(),
+                    fiat_amount: "100000".into(),
                     invoice: Some(payout.invoice),
                 })
                 .unwrap(),
@@ -3586,7 +3629,7 @@ async fn lock_poll_and_release_pay_the_buyer_first() {
     let payout = ctx
         .require_buyer()
         .new_payout_invoice(
-            100_000_000,
+            10_000_000_000,
             "twine buyer",
             crate::constant::MIN_TLC_EXPIRY_LIMIT_MS,
         )

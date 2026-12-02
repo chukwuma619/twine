@@ -36,16 +36,76 @@ pub fn routing_budget_shannons(principal: u128, fee_per_thousand: u64) -> u128 {
         .div_ceil(1_000)
 }
 
-/// Hold amount: the buyer's principal plus the routing budget for this invoice.
-pub fn hold_lock_shannons(principal: u128, via_trampoline: bool) -> Result<u128> {
-    let rate = if via_trampoline {
+/// Coordinator fee in shannons: `ceil(principal * percent / 100)`.
+pub fn coordinator_fee_shannons(principal: u128, percent: u64) -> u128 {
+    if principal == 0 || percent == 0 {
+        return 0;
+    }
+    principal.saturating_mul(u128::from(percent)).div_ceil(100)
+}
+
+/// How the coordinator is split. An odd shannon stays on the seller's half.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeeSplit {
+    pub total_shannons: u128,
+    pub buyer_shannons: u128,
+    pub seller_shannons: u128,
+    /// Principal minus the buyer's half.
+    pub invoice_shannons: u128,
+}
+
+pub fn fee_split(principal: u128, percent: u64) -> Result<FeeSplit> {
+    let total_shannons = coordinator_fee_shannons(principal, percent);
+    let buyer_shannons = total_shannons / 2;
+    let seller_shannons = total_shannons - buyer_shannons;
+    let invoice_shannons = principal
+        .checked_sub(buyer_shannons)
+        .filter(|amount| *amount > 0)
+        .context("coordinator leaves nothing for the buyer to receive")?;
+    Ok(FeeSplit {
+        total_shannons,
+        buyer_shannons,
+        seller_shannons,
+        invoice_shannons,
+    })
+}
+
+/// Buyer invoice amount for this split.
+pub fn invoice_shannons(principal: u128, percent: u64) -> Result<u128> {
+    Ok(fee_split(principal, percent)?.invoice_shannons)
+}
+
+/// Seller lock: principal, the seller's half, and the routing budget on the invoice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldAmounts {
+    pub lock_shannons: u128,
+    pub routing_budget_shannons: u128,
+    pub fee_shannons: u128,
+    pub buyer_fee_shannons: u128,
+    pub seller_fee_shannons: u128,
+    pub invoice_shannons: u128,
+}
+
+pub fn hold_amounts(principal: u128, via_trampoline: bool, percent: u64) -> Result<HoldAmounts> {
+    let split = fee_split(principal, percent)?;
+    let routing_rate = if via_trampoline {
         crate::constant::TRAMPOLINE_MAX_FEE_RATE
     } else {
         crate::constant::MAX_FEE_RATE
     };
-    principal
-        .checked_add(routing_budget_shannons(principal, rate))
-        .context("hold amount overflows")
+    let routing_budget_shannons = routing_budget_shannons(split.invoice_shannons, routing_rate);
+    let lock_shannons = principal
+        .checked_add(split.seller_shannons)
+        .and_then(|sum| sum.checked_add(routing_budget_shannons))
+        .context("hold amount overflows")?;
+    Ok(HoldAmounts {
+        lock_shannons,
+        routing_budget_shannons,
+        fee_shannons: split.total_shannons,
+        buyer_fee_shannons: split.buyer_shannons,
+        seller_fee_shannons: split.seller_shannons,
+        invoice_shannons: split.invoice_shannons,
+    })
 }
 
 pub fn normalize_payment_method(value: &str) -> Result<String, &'static str> {
@@ -420,6 +480,34 @@ mod tests {
         assert!(fiber_addr_is_reachable(
             "/dns4/bottle.fiber.channel/tcp/8119"
         ));
+    }
+
+    #[test]
+    fn the_desk_fee_is_split_and_the_route_uses_the_invoice() {
+        let plain = hold_amounts(100_000_000, false, 0).unwrap();
+        assert_eq!(plain.invoice_shannons, 100_000_000);
+        assert_eq!(plain.routing_budget_shannons, 500_000);
+        assert_eq!(plain.fee_shannons, 0);
+        assert_eq!(plain.lock_shannons, 100_500_000);
+        let charged = hold_amounts(100_000_000, false, 1).unwrap();
+        assert_eq!(charged.buyer_fee_shannons, 500_000);
+        assert_eq!(charged.seller_fee_shannons, 500_000);
+        assert_eq!(charged.invoice_shannons, 99_500_000);
+        assert_eq!(charged.routing_budget_shannons, 497_500);
+        assert_eq!(charged.lock_shannons, 100_997_500);
+        let ten = hold_amounts(100_000_000, false, 10).unwrap();
+        assert_eq!(ten.fee_shannons, 10_000_000);
+        assert_eq!(ten.buyer_fee_shannons, 5_000_000);
+        assert_eq!(ten.invoice_shannons, 95_000_000);
+        let trampoline = hold_amounts(100_000_000, true, 1).unwrap();
+        assert_eq!(trampoline.routing_budget_shannons, 1_990_000);
+        assert_eq!(trampoline.lock_shannons, 102_490_000);
+        let odd = fee_split(100, 1).unwrap();
+        assert_eq!(odd.total_shannons, 1);
+        assert_eq!(odd.buyer_shannons, 0);
+        assert_eq!(odd.seller_shannons, 1);
+        assert_eq!(coordinator_fee_shannons(100_000_000, 0), 0);
+        assert_eq!(coordinator_fee_shannons(100_000_000, 10), 10_000_000);
     }
 
     #[test]

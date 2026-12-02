@@ -18,7 +18,7 @@ Licensed under the [MIT License](LICENSE). Contributions follow [CONTRIBUTING.md
 
 1. The seller posts CKB for sale: a price, a local currency, min and max, and one payment-method label. The label is public. The account number is sent in the trade chat once fiat opens, and the daemon does not store it. One trade can be open on a post.
 2. The buyer mints secret `S_b` on their own Fiber node and takes a slice with a payout invoice under `H(S_b)`.
-3. The daemon creates a hold invoice under the same hash, for the trade amount plus the Fiber routing budget (`0.5%`, or `2%` for a trampoline invoice). It stores no preimage. The buyer's invoice stays the trade amount.
+3. The daemon creates a hold invoice under the same hash. It stores no preimage. The coordinator (`TWINE_COORDINATOR_FEE`, a percent from 0 to 10, default 0) is split in half and frozen on the trade. The buyer's invoice is the trade minus their half. The seller locks the trade, plus their half, plus Fiber's routing budget on that invoice (`0.5%`, or `2%` for a trampoline invoice). The payout's fee cap is that routing budget, so Fiber cannot spend the coordinator as routing. The hub keeps both halves only after the buyer is paid and the hold is settled. A cancel, an expiry, or a refund returns them with the rest of the hold. A trade under 100 CKB is refused.
 4. The seller pays that hold from their own node. The daemon then asks Fiber whether the buyer invoice has a route, with `send_payment` and `dry_run: true`. That call builds a path. It does not send the payment.
 5. Fiat moves bank-to-bank outside Twine. The buyer marks it sent. The seller releases. The hub pays the buyer's invoice, learns `S_b`, arms the watchtower, and settles the hold.
 6. If nobody settles, Fiber's timelock returns the CKB to the seller.
@@ -60,7 +60,7 @@ The solver cannot post, take, or replace the payout invoice. A replacement invoi
 | `1059` | NIP-59 gift wrap. Signed by a one-time key. |
 | `4242` | The rumor inside that wrap. The content is the action or the reply. |
 | `31420` | Public addressable sell order. `d` tag is the order id. |
-| `31421` | Public Fiber node announcement: pubkey, listen addresses, solver list, solver window. `d` tag is `fiber-node`. |
+| `31421` | Public Fiber node announcement: pubkey, listen addresses, solver list, solver window, and `coordinator`, a percent from 0 to 10. `d` tag is `fiber-node`. |
 | `31422` | Public trade outcome (`settled`, `fiat-owed`, `buyer-unpaid`, `unresolved`). `d` tag is the trade id. `resolution` says whether a settled trade was a seller release or a solver award. |
 | `31423` | Public CKB/fiat rates. `d` tag is `ckb-rates`. |
 | `4243` | Trade chat. Signed by the sender. NIP-44 under a key derived for that trade. The `t` tag is the trade id. The daemon is not a party to it. |
@@ -75,7 +75,7 @@ twine-app ──NIP-44──► Nostr relays ◄──NIP-44── twine-daemon 
      └──── FCM wake ── twine-push (watches #p tags)
 ```
 
-Traders pay holds and receive payouts on their own Fiber nodes, often via [Fiber Studio](https://getfiberstudio.com). The hub node is where hold invoices are locked. Wallets open channels to it. The daemon pays the buyer's invoice. It does not open, fund, or rebalance a channel. Routing budget that a direct channel does not spend stays in the hub channel.
+Traders pay holds and receive payouts on their own Fiber nodes, often via [Fiber Studio](https://getfiberstudio.com). The hub node is where hold invoices are locked. Wallets open channels to it. The daemon pays the buyer's invoice. It does not open, fund, or rebalance a channel. Routing budget that a direct channel does not spend stays in the hub channel. Both halves of the coordinator, when one is set, stay there only after that payout settles the hold.
 
 SQLite stores orders, trades, and processed events. The preimage is removed from the daemon database after settle. The watchtower copy remains for channel safety. A trampoline payout passes the invoice string, so Fiber copies the payment secret, plus `trampoline_hops` when the invoice has a hint. The local decoder is the fallback when Fiber refuses an unknown attribute. The dry-run route check uses the same payment.
 
@@ -91,6 +91,7 @@ Export these before `cargo run`. On a VPS, systemd loads the same variables. See
 | `TWINE_RPC_TOKEN` | yes | Biscuit for that RPC, sent as `Authorization: Bearer`. |
 | `FIBER_NETWORK` | no | `testnet` (default), `mainnet`, or `dev` (local e2e). Selects invoice currency `Fibt`, `Fibb`, or `Fibd`. |
 | `TWINE_ADMIN` | no | Nostr pubkey allowed to add, remove, and change solvers. Hex or `npub`. Empty means nobody can appoint a solver, so disputes are refused. |
+| `TWINE_COORDINATOR_FEE` | no | Percent of the trade the hub collects. `10` is 10%. Default `0`. The maximum is `10`. Published on kind `31421` as `coordinator`. The app shows that percentage. Split in half: the buyer invoices less, the seller locks more. The percent is saved on the trade when it opens. The hub keeps both halves only after the buyer is paid. |
 | `TWINE_DB` | no | SQLite path. Default `./twine.db`. |
 | `TWINE_COINGECKO_API_KEY` | no | Demo key sent as `x-cg-demo-api-key`. Empty uses the keyless API, which shares an IP rate limit. |
 | `RUST_LOG` | no | Tracing filter. Default `info`. |
@@ -129,7 +130,7 @@ make e2e-down   # stop nodes
 
 ## Not in this repo yet
 
-There is no fee, no rating aggregate, no bond, no UDT market, no `twine-cli`, and no coordinator Docker image. The Fiber image under `docker/` is the node, not the daemon.
+There is no rating aggregate, no bond, no UDT market, no `twine-cli`, and no coordinator Docker image. The Fiber image under `docker/` is the node, not the daemon.
 
 Next, in order:
 
@@ -137,9 +138,8 @@ Next, in order:
 2. Per-method fiat windows that still leave the release grace, the solver window, and the Fiber routing buffer.
 3. Client trust from kind `31422` (settled count, completion, time to pay, time to release), and a separate solver app. The trading app does not appoint solvers or send `resolve`.
 4. A protocol version, a coordinator image, hub health on kind `31421`, ad expiry, and maintenance mode.
-5. One coordinator fee, default 0%, taken only as the difference between the hold and the buyer invoice after the buyer is paid. The hub still cannot settle before that payout.
-6. `twine-cli`, then an optional MCP server in front of it. The CLI holds no Fiber key. No tool pays an invoice.
-7. A public book and hub directory on twine-web. UDT markets wait until mainnet public nodes actually hold those assets.
-8. `hop_hints`, Fiber websocket updates, relay failover, encrypted receipts, and external signers.
+5. `twine-cli`, then an optional MCP server in front of it. The CLI holds no Fiber key. No tool pays an invoice.
+6. A public book and hub directory on twine-web. UDT markets wait until mainnet public nodes actually hold those assets.
+7. `hop_hints`, Fiber websocket updates, relay failover, encrypted receipts, and external signers.
 
 Later, once people are trading: a third-party audit before serious mainnet money, buy-side ads, a dispute assistant that never moves funds and never awards, and reputation across hubs a client already trusts. The hold stays one buyer-minted hash, and one hub keeps one published solver.

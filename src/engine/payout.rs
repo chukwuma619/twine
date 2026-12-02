@@ -67,8 +67,12 @@ impl<F: FiberRpc + 'static> Engine<F> {
                     "payout invoice hash algorithm does not match the hold",
                 );
             }
-            if let Err(reason) = payout_invoice_ok(&parsed, self.fiber.currency(), trade.shannons) {
-                return self.fail_payout(&trade, reason);
+            let expected = match crate::util::invoice_shannons(trade.shannons, trade.coordinator) {
+                Ok(amount) => amount,
+                Err(error) => return self.fail_payout(&trade, &error.to_string()),
+            };
+            if let Err(reason) = payout_invoice_ok(&parsed, self.fiber.currency(), expected) {
+                return self.fail_payout(&trade, &reason);
             }
             if parsed
                 .expires_at_ms

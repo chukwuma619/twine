@@ -1,5 +1,6 @@
 use crate::constant::{
-    DEFAULT_DB_PATH, DEV_INVOICE_CURRENCY, MAINNET_INVOICE_CURRENCY, TESTNET_INVOICE_CURRENCY,
+    DEFAULT_DB_PATH, DEV_INVOICE_CURRENCY, MAINNET_INVOICE_CURRENCY, MAX_COORDINATOR,
+    TESTNET_INVOICE_CURRENCY,
 };
 use crate::fiber::require_rpc_url;
 use anyhow::{Context, Result, bail};
@@ -26,6 +27,7 @@ pub struct Config {
     pub rpc_token: String,
     pub db_path: PathBuf,
     pub admin: Option<String>,
+    pub coordinator: u64,
 }
 
 impl Config {
@@ -60,6 +62,7 @@ impl Config {
             Ok(value) => canonical_pubkey(&value, "TWINE_ADMIN")?,
             Err(_) => None,
         };
+        let coordinator = coordinator_from_env()?;
         Ok(Self {
             network,
             invoice_currency: currency,
@@ -69,8 +72,31 @@ impl Config {
             rpc_token,
             db_path,
             admin,
+            coordinator,
         })
     }
+}
+
+/// `TWINE_COORDINATOR_FEE`. Unset or blank is 0. Above [MAX_COORDINATOR] is refused.
+pub fn coordinator_from_env() -> Result<u64> {
+    let Ok(value) = std::env::var("TWINE_COORDINATOR_FEE") else {
+        return Ok(0);
+    };
+    parse_coordinator(&value)
+}
+
+fn parse_coordinator(value: &str) -> Result<u64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let percent: u64 = trimmed.parse().with_context(|| {
+        format!("TWINE_COORDINATOR_FEE must be a whole number from 0 to {MAX_COORDINATOR}")
+    })?;
+    if percent > MAX_COORDINATOR {
+        bail!("TWINE_COORDINATOR_FEE must be from 0 to {MAX_COORDINATOR}, got {percent}");
+    }
+    Ok(percent)
 }
 
 pub fn invoice_currency(network: &str) -> Result<&'static str> {
@@ -112,5 +138,15 @@ mod tests {
         );
         assert!(canonical_pubkey("  ", "TWINE_ADMIN").unwrap().is_none());
         assert!(canonical_pubkey("not-a-key", "TWINE_ADMIN").is_err());
+    }
+
+    #[test]
+    fn fee_rate_defaults_to_zero_and_rejects_a_typo() {
+        assert_eq!(super::parse_coordinator("").unwrap(), 0);
+        assert_eq!(super::parse_coordinator("  10 ").unwrap(), 10);
+        assert!(super::parse_coordinator("1.5").is_err());
+        assert!(super::parse_coordinator("11").is_err());
+        assert!(super::parse_coordinator("101").is_err());
+        assert!(super::parse_coordinator("-1").is_err());
     }
 }

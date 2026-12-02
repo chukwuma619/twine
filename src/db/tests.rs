@@ -9,7 +9,7 @@ fn sample_order(available: u128) -> Order {
         maker_nostr: "seller".into(),
         maker_fiber: "fiber".into(),
         available_shannons: available,
-        fiat_currency: "NGN".into(),
+        fiat_currency: "USD".into(),
         price_per_ckb: "1000".into(),
         min: "1000".into(),
         max: "10000".into(),
@@ -51,6 +51,7 @@ fn sample_trade(shannons: u128) -> Trade {
         dispute_by: None,
         resolution: None,
         seal_challenge: None,
+        coordinator: 0,
     }
 }
 
@@ -103,7 +104,7 @@ fn orders_lists_what_was_inserted() {
     let orders = db.orders().unwrap();
     assert_eq!(orders.len(), 1);
     assert_eq!(orders[0].id, "order");
-    assert_eq!(orders[0].fiat_currency, "NGN");
+    assert_eq!(orders[0].fiat_currency, "USD");
 }
 
 #[test]

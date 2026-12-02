@@ -399,6 +399,8 @@ pub struct FiberNodeAnnouncement {
     pub pubkey: String,
     pub solvers: Vec<PublishedSolver>,
     pub addresses: Vec<String>,
+    /// Percent collected on a trade.
+    pub coordinator: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,8 +427,14 @@ pub struct CancelPayload {
 pub struct PayInvoicePayload {
     pub invoice: String,
     pub amount_shannons: String,
+    /// Buyer invoice amount. The trade minus the buyer's half.
+    pub invoice_shannons: String,
     pub lock_shannons: String,
     pub routing_budget_shannons: String,
+    /// Both fee halves.
+    pub fee_shannons: String,
+    pub buyer_fee_shannons: String,
+    pub seller_fee_shannons: String,
     pub order_id: String,
     pub seller_nostr: String,
     pub buyer_nostr: String,
@@ -634,6 +642,9 @@ pub struct TradeSnapshot {
     /// `seller-release`, `solver-award`, `buyer-unpaid`, or `fiat-owed`, once written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<String>,
+    /// Percent frozen when the trade opened.
+    #[serde(default)]
+    pub coordinator: u64,
 }
 
 impl TradeSnapshot {
@@ -666,6 +677,7 @@ impl TradeSnapshot {
             dispute_status: trade.dispute_status.clone(),
             dispute_by: trade.dispute_by.clone(),
             resolution: trade.resolution.clone(),
+            coordinator: trade.coordinator,
         }
     }
 }
@@ -758,6 +770,8 @@ pub struct Trade {
     pub dispute_by: Option<String>,
     /// `seller-release`, `solver-award`, `buyer-unpaid`, or `fiat-owed`.
     pub resolution: Option<String>,
+    /// Percent frozen when the trade opened. Later changes to `TWINE_COORDINATOR_FEE` do not apply.
+    pub coordinator: u64,
 }
 
 impl Trade {
@@ -850,7 +864,7 @@ mod tests {
             .with_payload(NewOrderPayload {
                 side: "sell".into(),
                 available_ckb: "10".into(),
-                fiat_currency: "NGN".into(),
+                fiat_currency: "USD".into(),
                 price_per_ckb: "1500".into(),
                 min: "1000".into(),
                 max: "5000".into(),
@@ -861,7 +875,7 @@ mod tests {
         let parsed: Envelope = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.client_action(), Some(ClientAction::NewOrder));
         let payload: NewOrderPayload = parsed.decode_payload().unwrap();
-        assert_eq!(payload.fiat_currency, "NGN");
+        assert_eq!(payload.fiat_currency, "USD");
     }
 
     #[test]
@@ -878,7 +892,7 @@ mod tests {
         let mut closed = sample_order("sell", "seller", "fiber-seller");
         closed.status = "canceled".into();
         assert_eq!(closed.public().status, "canceled");
-        assert!(published.contains("NGN"));
+        assert!(published.contains("USD"));
         let buy = sample_order("buy", "buyer", "fiber-buyer");
         assert_eq!(buy.public().side, "buy");
         assert_eq!(buy.public().maker_nostr_pubkey, "buyer");
@@ -894,7 +908,7 @@ mod tests {
             maker_nostr: maker.into(),
             maker_fiber: fiber.into(),
             available_shannons: 1,
-            fiat_currency: "NGN".into(),
+            fiat_currency: "USD".into(),
             price_per_ckb: "1".into(),
             min: "1".into(),
             max: "2".into(),

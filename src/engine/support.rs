@@ -109,11 +109,11 @@ pub async fn open_order(engine: &Engine<HttpFiber>, seller: &str) -> String {
             Envelope::new(NEW_ORDER)
                 .with_payload(NewOrderPayload {
                     side: "sell".into(),
-                    available_ckb: "10".into(),
-                    fiat_currency: "NGN".into(),
+                    available_ckb: "100".into(),
+                    fiat_currency: "USD".into(),
                     price_per_ckb: "1000".into(),
-                    min: "1000".into(),
-                    max: "10000".into(),
+                    min: "100000".into(),
+                    max: "100000".into(),
                     payment_method: "Bank transfer".into(),
                 })
                 .unwrap(),
@@ -130,7 +130,7 @@ pub async fn take(ctx: &TestContext, buyer: &str, order_id: &str) -> (String, St
     let payout_node = ctx.buyer.as_ref().unwrap_or(&ctx.fiber);
     let payout = payout_node
         .new_payout_invoice(
-            100_000_000,
+            crate::constant::MIN_TRADE_SHANNONS,
             "twine payout",
             crate::constant::MIN_TLC_EXPIRY_LIMIT_MS,
         )
@@ -143,7 +143,7 @@ pub async fn take(ctx: &TestContext, buyer: &str, order_id: &str) -> (String, St
             Envelope::new(TAKE)
                 .with_payload(TakePayload {
                     order_id: order_id.into(),
-                    fiat_amount: "1000".into(),
+                    fiat_amount: "100000".into(),
                     invoice: Some(payout.invoice),
                 })
                 .unwrap(),

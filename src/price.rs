@@ -239,20 +239,21 @@ mod tests {
 
     #[test]
     fn supported_list_keeps_three_letter_codes() {
-        let codes = parse_supported_currencies(r#"["usd","NGN","usdt","btc","x","",null,3,"eur"]"#)
-            .unwrap();
-        assert_eq!(codes, vec!["BTC", "EUR", "NGN", "USD"]);
+        let codes =
+            parse_supported_currencies(r#"["usd","krw","gbp","usdt","btc","x","",null,3,"eur"]"#)
+                .unwrap();
+        assert_eq!(codes, vec!["BTC", "EUR", "GBP", "KRW", "USD"]);
     }
 
     #[test]
     fn a_null_quote_does_not_drop_the_others() {
         let rates = parse_price_body(
-            r#"{"nervos-network":{"usd":0.0028,"ngn":"6.40","jpy":0,"bgn":null,"usdt":1.2,"eur":-1,"last_updated_at":1795911482}}"#,
+            r#"{"nervos-network":{"usd":0.0028,"gbp":"6.40","jpy":0,"bgn":null,"usdt":1.2,"eur":-1,"last_updated_at":1795911482}}"#,
         )
         .unwrap();
         assert_eq!(rates.published_at, 1_795_911_482);
         assert_eq!(rates.rates.get("USD").map(String::as_str), Some("0.0028"));
-        assert_eq!(rates.rates.get("NGN").map(String::as_str), Some("6.4"));
+        assert_eq!(rates.rates.get("GBP").map(String::as_str), Some("6.4"));
         assert!(!rates.rates.contains_key("JPY"));
         assert!(!rates.rates.contains_key("BGN"));
         assert!(!rates.rates.contains_key("USDT"));
@@ -263,7 +264,7 @@ mod tests {
     #[test]
     fn full_precision_keeps_a_sub_cent_ckb_price() {
         let rates = parse_price_body(
-            r#"{"nervos-network":{"usd":0.0007782611204247069,"ngn":1.0557501229121362,"last_updated_at":1795911482}}"#,
+            r#"{"nervos-network":{"usd":0.0007782611204247069,"gbp":1.0557501229121362,"last_updated_at":1795911482}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -271,7 +272,7 @@ mod tests {
             Some("0.0007782611204247069")
         );
         assert_eq!(
-            rates.rates.get("NGN").map(String::as_str),
+            rates.rates.get("GBP").map(String::as_str),
             Some("1.0557501229121362")
         );
     }

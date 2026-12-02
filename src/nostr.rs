@@ -219,6 +219,7 @@ pub async fn publish_outbounds(client: &Client, keys: &Keys, outbound: &[Outboun
                     &announcement.pubkey,
                     &announcement.solvers,
                     &announcement.addresses,
+                    announcement.coordinator,
                 )?;
                 publish_event(client, &event).await?;
             }
@@ -299,6 +300,7 @@ pub fn fiber_node_event(
     pubkey: &str,
     solvers: &[PublishedSolver],
     addresses: &[String],
+    coordinator: u64,
 ) -> Result<Event> {
     let pubkey = pubkey.trim();
     if pubkey.is_empty() {
@@ -319,6 +321,7 @@ pub fn fiber_node_event(
         "solver": solvers,
         "solver_window_secs": window,
         "addresses": addresses,
+        "coordinator": coordinator,
     })
     .to_string();
     Ok(EventBuilder::new(Kind::from(KIND_FIBER_NODE), content)
@@ -356,7 +359,7 @@ mod tests {
 
         let keys = Keys::generate();
         let mut rates = BTreeMap::new();
-        rates.insert("NGN".to_string(), "6.4".to_string());
+        rates.insert("USD".to_string(), "6.4".to_string());
         rates.insert("USD".to_string(), "0.0028".to_string());
         let event = ckb_rates_event(
             &keys,
@@ -370,7 +373,7 @@ mod tests {
         assert_eq!(event.tags.identifier().as_deref(), Some(CKB_RATES_TAG));
         let content: serde_json::Value = serde_json::from_str(&event.content).unwrap();
         assert_eq!(content["published_at"], 1_700_000_000);
-        assert_eq!(content["rates"]["NGN"], "6.4");
+        assert_eq!(content["rates"]["USD"], "6.4");
         assert_eq!(content["rates"]["USD"], "0.0028");
         assert!(event.verify().is_ok());
     }
@@ -442,7 +445,7 @@ mod tests {
     #[test]
     fn fiber_node_event_is_signed_by_the_daemon() {
         let keys = Keys::generate();
-        let event = fiber_node_event(&keys, " 02abc ", &[], &[]).unwrap();
+        let event = fiber_node_event(&keys, " 02abc ", &[], &[], 0).unwrap();
         event.verify().unwrap();
         assert_eq!(event.kind, Kind::from(KIND_FIBER_NODE));
         assert!(event.tags.iter().any(|tag| {
@@ -453,6 +456,7 @@ mod tests {
         assert_eq!(body["pubkey"], "02abc");
         assert!(body["solver"].as_array().unwrap().is_empty());
         assert!(body["solver_window_secs"].is_null());
+        assert_eq!(body["coordinator"], 0);
         let with_solver = fiber_node_event(
             &keys,
             "02abc",
@@ -461,6 +465,7 @@ mod tests {
                 permission: crate::types::SOLVER_READ_WRITE.into(),
             }],
             &["/ip4/1.2.3.4/tcp/8228".into()],
+            10,
         )
         .unwrap();
         let solved: serde_json::Value = serde_json::from_str(with_solver.content.as_str()).unwrap();
@@ -474,6 +479,7 @@ mod tests {
             crate::constant::SOLVER_WINDOW_SECS
         );
         assert_eq!(solved["addresses"][0], "/ip4/1.2.3.4/tcp/8228");
-        assert!(fiber_node_event(&keys, " ", &[], &[]).is_err());
+        assert_eq!(solved["coordinator"], 10);
+        assert!(fiber_node_event(&keys, " ", &[], &[], 0).is_err());
     }
 }

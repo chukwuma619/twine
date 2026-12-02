@@ -1,3 +1,4 @@
+use crate::constant::MIN_TRADE_SHANNONS;
 use crate::util::{AmountError, ckb_to_shannons, fiat_to_shannons, parse_decimal};
 
 pub fn validate_new_order(
@@ -27,8 +28,12 @@ pub fn validate_new_order(
         return Err(AmountError::Invalid("min"));
     }
     let shannons = ckb_to_shannons(available)?;
-    if shannons == 0 {
-        return Err(AmountError::Invalid("available_ckb"));
+    if shannons < MIN_TRADE_SHANNONS {
+        return Err(AmountError::Invalid("Offer at least 100 CKB."));
+    }
+    let min_shannons = fiat_to_shannons(min, price)?;
+    if min_shannons < MIN_TRADE_SHANNONS {
+        return Err(AmountError::Invalid("The minimum trade is 100 CKB."));
     }
     Ok(shannons)
 }
@@ -48,8 +53,8 @@ pub fn validate_take(
         return Err(AmountError::Invalid("fiat_amount"));
     }
     let shannons = fiat_to_shannons(fiat, price)?;
-    if shannons == 0 {
-        return Err(AmountError::Invalid("fiat_amount"));
+    if shannons < MIN_TRADE_SHANNONS {
+        return Err(AmountError::Invalid("The minimum trade is 100 CKB."));
     }
     if shannons > available_shannons {
         return Err(AmountError::Invalid("available_ckb"));
@@ -68,20 +73,32 @@ mod tests {
             AmountError::Invalid("fiat_amount")
         );
         assert_eq!(
-            validate_take("200", "100", "200", "10", 1).unwrap_err(),
+            validate_take("200000", "100000", "200000", "1000", 10_000_000_000).unwrap_err(),
             AmountError::Invalid("available_ckb")
         );
         assert_eq!(
-            validate_take("100", "100", "200", "10", 10_000_000_000).unwrap(),
-            1_000_000_000
+            validate_take("100000", "100000", "200000", "1000", 20_000_000_000).unwrap(),
+            10_000_000_000
+        );
+        assert_eq!(
+            validate_take("50000", "1000", "200000", "1000", 20_000_000_000).unwrap_err(),
+            AmountError::Invalid("The minimum trade is 100 CKB.")
         );
     }
 
     #[test]
     fn new_order_requires_positive_book() {
-        assert!(validate_new_order("10", "1500", "1000", "9000", "NGN").is_ok());
-        assert!(validate_new_order("0", "1500", "1000", "9000", "NGN").is_err());
-        assert!(validate_new_order("10", "1500", "9000", "1000", "NGN").is_err());
-        assert!(validate_new_order("1", "1500", "2000", "9000", "NGN").is_err());
+        assert!(validate_new_order("200", "1500", "150000", "300000", "USD").is_ok());
+        assert!(validate_new_order("0", "1500", "150000", "300000", "USD").is_err());
+        assert!(validate_new_order("200", "1500", "300000", "150000", "USD").is_err());
+        assert!(validate_new_order("100", "1500", "300000", "400000", "USD").is_err());
+        assert_eq!(
+            validate_new_order("99", "1500", "148500", "148500", "USD").unwrap_err(),
+            AmountError::Invalid("Offer at least 100 CKB.")
+        );
+        assert_eq!(
+            validate_new_order("200", "1500", "1000", "300000", "USD").unwrap_err(),
+            AmountError::Invalid("The minimum trade is 100 CKB.")
+        );
     }
 }

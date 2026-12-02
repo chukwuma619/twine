@@ -40,16 +40,19 @@ pub(super) fn pay_invoice_replies(
     invoice: String,
     created_at: i64,
     hold_secs: u64,
-    lock_shannons: u128,
-    routing_budget_shannons: u128,
+    amounts: crate::util::HoldAmounts,
 ) -> Result<Vec<Outbound>> {
     let pay = Envelope::new(PAY_INVOICE)
         .with_trade(&trade.id)
         .with_payload(PayInvoicePayload {
             invoice,
             amount_shannons: trade.shannons.to_string(),
-            lock_shannons: lock_shannons.to_string(),
-            routing_budget_shannons: routing_budget_shannons.to_string(),
+            invoice_shannons: amounts.invoice_shannons.to_string(),
+            lock_shannons: amounts.lock_shannons.to_string(),
+            routing_budget_shannons: amounts.routing_budget_shannons.to_string(),
+            fee_shannons: amounts.fee_shannons.to_string(),
+            buyer_fee_shannons: amounts.buyer_fee_shannons.to_string(),
+            seller_fee_shannons: amounts.seller_fee_shannons.to_string(),
             order_id: order.id.clone(),
             seller_nostr: trade.seller_nostr.clone(),
             buyer_nostr: trade.buyer_nostr.clone(),
@@ -199,16 +202,18 @@ pub(super) fn payout_invoice_ok(
     parsed: &ParsedInvoice,
     currency: &str,
     shannons: u128,
-) -> Result<(), &'static str> {
+) -> Result<(), String> {
     if parsed.has_udt {
-        return Err("payout invoice is a UDT invoice, not CKB");
+        return Err("payout invoice is a UDT invoice, not CKB".into());
     }
     if parsed.currency != currency {
-        return Err("payout invoice currency does not match this node");
+        return Err("payout invoice currency does not match this node".into());
     }
     match parsed.amount {
         Some(amount) if amount == shannons => Ok(()),
-        Some(_) => Err("payout invoice amount does not match the trade"),
-        None => Err("payout invoice amount is required"),
+        Some(amount) => Err(format!(
+            "payout invoice must be for {shannons} shannons, got {amount}"
+        )),
+        None => Err("payout invoice amount is required".into()),
     }
 }

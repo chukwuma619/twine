@@ -38,6 +38,7 @@ async fn main() -> Result<()> {
 
     let db = Arc::new(Db::open(&config.db_path)?);
     info!(network = %config.network, currency = %config.invoice_currency, "fiber");
+    info!(coordinator = config.coordinator, "coordinator percent");
     let fiber = Arc::new(HttpFiber::new(
         &config.rpc_url,
         &config.invoice_currency,
@@ -46,6 +47,7 @@ async fn main() -> Result<()> {
     pin_fiber_node(&db, fiber.as_ref()).await?;
     let mut engine = Engine::new(db.clone(), fiber);
     engine.set_operator(config.admin.clone(), Some(keys.public_key().to_hex()));
+    engine.set_coordinator(config.coordinator);
     engine.arm_watchtower().await?;
     let client = connect(&keys, &config.relays).await?;
 
@@ -180,6 +182,7 @@ fn spawn_relay_maintenance(
     rates: Arc<Mutex<Option<CkbRates>>>,
 ) {
     let db = engine.db.clone();
+    let coordinator = engine.coordinator();
     tokio::spawn(async move {
         let mut published_to = BTreeSet::new();
         let mut reported_down = false;
@@ -213,7 +216,16 @@ fn spawn_relay_maintenance(
                     }
                 };
                 if let Some(solvers) = solvers {
-                    match publish_presence(&client, &keys, &db, &solvers, rates.as_ref()).await {
+                    match publish_presence(
+                        &client,
+                        &keys,
+                        &db,
+                        &solvers,
+                        rates.as_ref(),
+                        coordinator,
+                    )
+                    .await
+                    {
                         Ok(None) => published_to.extend(up.clone()),
                         Ok(Some(urls)) => published_to.extend(urls),
                         Err(error) => {
@@ -252,6 +264,7 @@ async fn publish_presence(
     db: &Db,
     solvers: &[twine_daemon::PublishedSolver],
     rates: Option<&CkbRates>,
+    coordinator: u64,
 ) -> Result<Option<BTreeSet<String>>> {
     let mut accepted = None;
     let mut sent = false;
@@ -266,7 +279,7 @@ async fn publish_presence(
             } else {
                 info!(pubkey = %pubkey, addresses = ?addresses, "fiber node for the app");
             }
-            let event = fiber_node_event(keys, &pubkey, solvers, &addresses)?;
+            let event = fiber_node_event(keys, &pubkey, solvers, &addresses, coordinator)?;
             let urls = accepted_relays(client, &event).await?;
             accepted = Some(relays_with_everything(accepted, urls));
             sent = true;

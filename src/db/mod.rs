@@ -177,6 +177,10 @@ impl Db {
         let _ = conn.execute("ALTER TABLE trades ADD COLUMN dispute_by TEXT", []);
         let _ = conn.execute("ALTER TABLE trades ADD COLUMN resolution TEXT", []);
         let _ = conn.execute("ALTER TABLE trades ADD COLUMN seal_challenge TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE trades ADD COLUMN coordinator INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS solvers (
