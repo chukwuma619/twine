@@ -84,7 +84,7 @@ pub const MIN_TRADE_CKB: u128 = 100;
 pub const MIN_TRADE_SHANNONS: u128 = MIN_TRADE_CKB * SHANNONS_PER_CKB;
 
 /// Smallest public donation, in CKB.
-pub const MIN_DONATION_CKB: u128 = 1_000;
+pub const MIN_DONATION_CKB: u128 = 100;
 
 pub const MIN_DONATION_SHANNONS: u128 = MIN_DONATION_CKB * SHANNONS_PER_CKB;
 

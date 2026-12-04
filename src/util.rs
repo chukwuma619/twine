@@ -243,7 +243,7 @@ pub fn parse_decimal(value: &str, field: &'static str) -> Result<Decimal, Amount
     Ok(parsed)
 }
 
-/// Donation amount in CKB. Exact shannons, at least 1,000 CKB, and small enough to store.
+/// Donation amount in CKB. Exact shannons, at least 100 CKB, and small enough to store.
 pub fn parse_donation_ckb(raw: &str) -> Result<u128, AmountError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 20 {
@@ -557,13 +557,13 @@ mod tests {
 
     #[test]
     fn donation_amounts_are_exact_shannons() {
-        assert_eq!(parse_donation_ckb("1000").unwrap(), 100_000_000_000);
-        assert_eq!(parse_donation_ckb(" 1000.5 ").unwrap(), 100_050_000_000);
+        assert_eq!(parse_donation_ckb("100").unwrap(), 10_000_000_000);
+        assert_eq!(parse_donation_ckb(" 100.5 ").unwrap(), 10_050_000_000);
         assert_eq!(
             parse_donation_ckb("10000.00000001").unwrap(),
             1_000_000_000_001
         );
-        assert!(parse_donation_ckb("999.99999999").is_err());
+        assert!(parse_donation_ckb("99.99999999").is_err());
         assert!(parse_donation_ckb("0.5").is_err());
         assert!(parse_donation_ckb("0").is_err());
         assert!(parse_donation_ckb("92233720369").is_err());

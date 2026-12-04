@@ -169,7 +169,7 @@ async fn create_donation<N: DonationNode>(
         return reject(StatusCode::BAD_REQUEST, "enter an amount in CKB");
     };
     let Ok(shannons) = parse_donation_ckb(&parsed.amount_ckb) else {
-        return reject(StatusCode::BAD_REQUEST, "at least 1000 CKB");
+        return reject(StatusCode::BAD_REQUEST, "at least 100 CKB");
     };
     if !take_slot(&state.recent) {
         return reject(StatusCode::TOO_MANY_REQUESTS, "slow down");
