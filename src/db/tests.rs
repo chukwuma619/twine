@@ -283,13 +283,13 @@ fn a_negative_balance_is_not_read_as_zero() {
 }
 
 #[test]
-fn schema_migrates_to_v3_and_creates_indexes() {
+fn schema_migrates_to_v4_and_creates_indexes() {
     let db = Db::open_in_memory().unwrap();
     let conn = db.conn.lock().unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let idx_count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'",
@@ -297,7 +297,7 @@ fn schema_migrates_to_v3_and_creates_indexes() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(idx_count, 10);
+    assert_eq!(idx_count, 11);
 }
 
 #[test]
