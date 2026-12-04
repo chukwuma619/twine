@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1.7
+
+FROM rust:1.95.0-bookworm AS builder
+
+WORKDIR /usr/src/twine
+
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/usr/src/twine/target \
+    cargo build --release --locked --bin twine-daemon \
+    && cp target/release/twine-daemon /usr/local/bin/twine-daemon
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --home-dir /data --create-home --uid 10001 twine
+
+WORKDIR /data
+ENV TWINE_DB=/data/twine.db
+
+COPY --from=builder /usr/local/bin/twine-daemon /usr/local/bin/twine-daemon
+
+USER twine
+VOLUME ["/data"]
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/twine-daemon"]

@@ -8,7 +8,7 @@ mod watchtower;
 
 pub use hint::{HintedInvoice, decode_hinted_invoice};
 pub use invoice::InvoiceRpc;
-pub use node::{FiberNodeInfo, InboundHold, NodeRpc};
+pub use node::{FiberNodeInfo, HubCapacity, InboundHold, NodeRpc};
 pub use payment::{
     PaymentRpc, SendFailureKind, classify_send_failure, payment_attempts_inflight,
     payment_expiry_limited, payment_invoice_expired, payment_route_failed, payment_session_exists,
@@ -20,6 +20,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::{Value, json};
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct InvoiceCreated {
@@ -95,6 +97,8 @@ pub struct HttpFiber {
     currency: String,
     auth: HeaderValue,
     http: reqwest::Client,
+    open_channels_cache: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
+    all_channels_cache: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
 }
 
 impl HttpFiber {
@@ -110,12 +114,41 @@ impl HttpFiber {
         }
         let auth = HeaderValue::from_str(&format!("Bearer {token}"))
             .context("TWINE_RPC_TOKEN is not a valid Authorization header value")?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .context("failed to build Fiber HTTP client")?;
         Ok(Self {
             url,
             currency: currency.into(),
             auth,
-            http: reqwest::Client::new(),
+            http,
+            open_channels_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            all_channels_cache: Arc::new(tokio::sync::Mutex::new(None)),
         })
+    }
+
+    pub(super) async fn list_channels_cached(&self, include_closed: bool) -> Result<Value> {
+        let (cache, ttl) = if include_closed {
+            (&self.all_channels_cache, Duration::from_millis(5_000))
+        } else {
+            (&self.open_channels_cache, Duration::from_millis(1_500))
+        };
+        let mut slot = cache.lock().await;
+        if let Some((at, cached)) = slot.as_ref()
+            && at.elapsed() < ttl
+        {
+            return Ok(cached.clone());
+        }
+        let result = self
+            .call(
+                "list_channels",
+                Some(json!({ "include_closed": include_closed })),
+            )
+            .await?;
+        *slot = Some((Instant::now(), result.clone()));
+        Ok(result)
     }
 
     async fn call(&self, method: &str, params: Option<Value>) -> Result<Value> {

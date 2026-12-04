@@ -319,7 +319,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
         invoice: &str,
     ) -> Result<Result<Vec<Outbound>, String>> {
         if trade.phase()? != Phase::WaitingInvoice {
-            return Ok(Err("this trade is not waiting for an invoice".into()));
+            return self.replay_bound_hold(trade);
         }
         let parsed = match self.fiber.parse_invoice(invoice).await {
             Ok(parsed) => parsed,
@@ -381,20 +381,17 @@ impl<F: FiberRpc + 'static> Engine<F> {
             Err(error) => return Ok(Err(format!("hold invoice failed: {error}"))),
         };
         let created_at = unix_now();
-        self.db.set_hold(
+        if let Err(error) = self.db.bind_hold_and_payout(
             &trade.id,
             &parsed.payment_hash,
             &created.invoice,
             created_at,
-        )?;
-        self.db.set_payout_with_final_delta(
-            &trade.id,
             invoice,
-            None,
             parsed.final_tlc_expiry_delta_ms,
-        )?;
-        self.db
-            .set_trade_state(&trade.id, Phase::WaitingHold.as_str())?;
+        ) {
+            let _ = self.fiber.cancel_invoice(&parsed.payment_hash).await;
+            return Err(error);
+        }
         self.watch(&trade.id)?;
         let order = self.require_order(&trade.order_id)?;
         Ok(Ok(pay_invoice_replies(
@@ -404,6 +401,32 @@ impl<F: FiberRpc + 'static> Engine<F> {
             created_at,
             hold_secs,
             amounts,
+        )?))
+    }
+
+    /// The gift wrap already created this hold. Send the same pay-invoice again
+    /// instead of opening another one.
+    fn replay_bound_hold(&self, trade: &Trade) -> Result<Result<Vec<Outbound>, String>> {
+        let (Some(invoice), Some(created_at)) = (
+            trade
+                .hold_invoice
+                .clone()
+                .filter(|invoice| !invoice.is_empty()),
+            trade.hold_created_at,
+        ) else {
+            return Ok(Err("this trade is not waiting for an invoice".into()));
+        };
+        let order = self.require_order(&trade.order_id)?;
+        let payout = trade.payout_invoice.as_deref().unwrap_or("");
+        let hold_secs = hold_secs_for_payout(payout, order.hold_secs);
+        let via_trampoline = crate::fiber::decode_hinted_invoice(payout).is_ok();
+        let amounts = match hold_amounts(trade.shannons, via_trampoline, trade.coordinator) {
+            Ok(amounts) => amounts,
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        self.watch(&trade.id)?;
+        Ok(Ok(pay_invoice_replies(
+            trade, &order, invoice, created_at, hold_secs, amounts,
         )?))
     }
 

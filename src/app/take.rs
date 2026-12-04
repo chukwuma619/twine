@@ -97,27 +97,42 @@ pub(crate) async fn on_take<F: FiberRpc + 'static>(
         seal_challenge: None,
         coordinator: engine.coordinator(),
     };
-    if let Err(error) = engine.db.commit_take(&trade) {
-        return Ok(vec![cant_do(sender, None, &error.to_string())]);
-    }
+    let trade = match engine.db.commit_take(&trade) {
+        Ok(trade) => trade,
+        Err(error) => return Ok(vec![cant_do(sender, None, &error.to_string())]),
+    };
     match engine.bind_buyer_hold(&trade, &invoice).await {
         Ok(Ok(outbound)) => Ok(outbound),
         Ok(Err(reason)) => {
-            engine
-                .db
-                .rollback_take(&trade.order_id, &trade.id, "", trade.shannons)?;
-            Ok(vec![cant_do(sender, Some(trade_id), &reason)])
+            if still_waiting_invoice(engine, &trade.id)? {
+                engine
+                    .db
+                    .rollback_take(&trade.order_id, &trade.id, "", trade.shannons)?;
+            }
+            Ok(vec![cant_do(sender, Some(trade.id), &reason)])
         }
         Err(error) => {
-            engine
-                .db
-                .rollback_take(&trade.order_id, &trade.id, "", trade.shannons)
-                .map_err(|rollback| {
-                    anyhow!("bind failed: {error:#}; rollback after bind failed: {rollback:#}")
-                })?;
+            if still_waiting_invoice(engine, &trade.id)? {
+                engine
+                    .db
+                    .rollback_take(&trade.order_id, &trade.id, "", trade.shannons)
+                    .map_err(|rollback| {
+                        anyhow!("bind failed: {error:#}; rollback after bind failed: {rollback:#}")
+                    })?;
+            }
             Err(error)
         }
     }
+}
+
+fn still_waiting_invoice<F: FiberRpc + 'static>(
+    engine: &Engine<F>,
+    trade_id: &str,
+) -> Result<bool> {
+    let Some(current) = engine.db.get_trade(trade_id)? else {
+        return Ok(false);
+    };
+    Ok(current.phase().ok() == Some(Phase::WaitingInvoice))
 }
 
 fn validate_take_amount(

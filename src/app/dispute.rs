@@ -327,7 +327,7 @@ pub(crate) fn merge_disclosure(
     let mut rows: Vec<Disclosure> = existing
         .and_then(|json| serde_json::from_str(json).ok())
         .unwrap_or_default();
-    rows.retain(|row| row.from != from);
+    rows.retain(|row| !crate::state::same_nostr(&row.from, from));
     rows.push(Disclosure {
         from: from.to_string(),
         evidence,
@@ -442,5 +442,12 @@ mod tests {
         assert_eq!(rows[0].evidence, vec![seller]);
         assert_eq!(rows[1].from, "buyer");
         assert_eq!(rows[1].evidence, vec![replaced]);
+
+        let upper_replaced = sample_solver_evidence();
+        let fourth = merge_disclosure(Some(&third), "BUYER", vec![upper_replaced.clone()]).unwrap();
+        let rows: Vec<Disclosure> = serde_json::from_str(&fourth).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].from, "BUYER");
+        assert_eq!(rows[1].evidence, vec![upper_replaced]);
     }
 }

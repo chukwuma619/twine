@@ -60,7 +60,7 @@ The solver cannot post, take, or replace the payout invoice. A replacement invoi
 | `1059` | NIP-59 gift wrap. Signed by a one-time key. |
 | `4242` | The rumor inside that wrap. The content is the action or the reply. |
 | `31420` | Public addressable sell order. `d` tag is the order id. |
-| `31421` | Public Fiber node announcement: pubkey, listen addresses, solver list, solver window, and `coordinator`, a percent from 0 to 10. `d` tag is `fiber-node`. |
+| `31421` | Public Fiber node announcement: pubkey, listen addresses, solver list, solver window, `coordinator` (a percent from 0 to 10), and optional `capacity` (open CKB channels and max/total outbound and inbound shannons). `d` tag is `fiber-node`. |
 | `31422` | Public trade outcome (`settled`, `fiat-owed`, `buyer-unpaid`, `unresolved`). `d` tag is the trade id. `resolution` says whether a settled trade was a seller release or a solver award. |
 | `31423` | Public CKB/fiat rates. `d` tag is `ckb-rates`. |
 | `4243` | Trade chat. Signed by the sender. NIP-44 under a key derived for that trade. The `t` tag is the trade id. The daemon is not a party to it. |
@@ -130,14 +130,14 @@ make e2e-down   # stop nodes
 
 ## Not in this repo yet
 
-There is no rating aggregate, no bond, no UDT market, no `twine-cli`, and no coordinator Docker image. The Fiber image under `docker/` is the node, not the daemon.
+There is no rating aggregate, no bond, no UDT market, and no `twine-cli`. A coordinator image is in `docker/Dockerfile.daemon` alongside the Fiber node image in `docker/Dockerfile`.
 
 Next, in order:
 
-1. Publish hub capacity on kind `31421`, and let a client read it before a take. The dry-run after the hold locks stays the check that opens fiat.
+1. Let the Flutter client read hub `capacity` on kind `31421` before a take. The dry-run after the hold locks stays the check that opens fiat.
 2. Per-method fiat windows that still leave the release grace, the solver window, and the Fiber routing buffer.
 3. Client trust from kind `31422` (settled count, completion, time to pay, time to release), and a separate solver app. The trading app does not appoint solvers or send `resolve`.
-4. A protocol version, a coordinator image, hub health on kind `31421`, ad expiry, and maintenance mode.
+4. A protocol version, hub health on kind `31421`, ad expiry, and maintenance mode.
 5. `twine-cli`, then an optional MCP server in front of it. The CLI holds no Fiber key. No tool pays an invoice.
 6. A public book and hub directory on twine-web. UDT markets wait until mainnet public nodes actually hold those assets.
 7. `hop_hints`, Fiber websocket updates, relay failover, encrypted receipts, and external signers.

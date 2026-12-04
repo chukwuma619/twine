@@ -19,7 +19,7 @@ const BAD_PERMISSION: &str = "permission must be read or read-write";
 const ALREADY: &str = "solver is already appointed";
 const MISSING: &str = "solver is not appointed";
 
-pub(crate) fn on_add_solver<F: FiberRpc + 'static>(
+pub(crate) async fn on_add_solver<F: FiberRpc + 'static>(
     engine: &Engine<F>,
     sender: &str,
     envelope: Envelope,
@@ -47,10 +47,10 @@ pub(crate) fn on_add_solver<F: FiberRpc + 'static>(
         return Ok(vec![cant_do(sender, None, ALREADY)]);
     }
     engine.db.insert_solver(&pubkey, permission)?;
-    confirmed(engine, sender, &envelope.action)
+    confirmed(engine, sender, &envelope.action).await
 }
 
-pub(crate) fn on_remove_solver<F: FiberRpc + 'static>(
+pub(crate) async fn on_remove_solver<F: FiberRpc + 'static>(
     engine: &Engine<F>,
     sender: &str,
     envelope: Envelope,
@@ -69,7 +69,7 @@ pub(crate) fn on_remove_solver<F: FiberRpc + 'static>(
     }
     let held = engine.db.disputes_for_solver(&pubkey)?;
     engine.db.remove_solver(&pubkey)?;
-    let mut outbound = confirmed(engine, sender, &envelope.action)?;
+    let mut outbound = confirmed(engine, sender, &envelope.action).await?;
     for (trade_id, state) in held {
         if state != DISPUTE_INITIATED && state != DISPUTE_IN_PROGRESS {
             continue;
@@ -95,7 +95,7 @@ pub(crate) fn on_remove_solver<F: FiberRpc + 'static>(
     Ok(outbound)
 }
 
-pub(crate) fn on_set_solver<F: FiberRpc + 'static>(
+pub(crate) async fn on_set_solver<F: FiberRpc + 'static>(
     engine: &Engine<F>,
     sender: &str,
     envelope: Envelope,
@@ -120,7 +120,7 @@ pub(crate) fn on_set_solver<F: FiberRpc + 'static>(
         return Ok(vec![cant_do(sender, None, MISSING)]);
     }
     engine.db.set_solver_permission(&pubkey, permission)?;
-    confirmed(engine, sender, &envelope.action)
+    confirmed(engine, sender, &envelope.action).await
 }
 
 fn admin_payload(envelope: &Envelope) -> Option<SolverAdminPayload> {
@@ -149,7 +149,7 @@ fn appointed_key(value: &str) -> Option<String> {
         .map(|key| canonical_party(&key.to_hex()))
 }
 
-fn confirmed<F: FiberRpc + 'static>(
+async fn confirmed<F: FiberRpc + 'static>(
     engine: &Engine<F>,
     sender: &str,
     action: &str,
@@ -158,7 +158,7 @@ fn confirmed<F: FiberRpc + 'static>(
         to: sender.to_string(),
         envelope: Envelope::new(action),
     }];
-    if let Some(announcement) = engine.fiber_announcement()? {
+    if let Some(announcement) = engine.fiber_announcement().await? {
         outbound.push(announcement);
     }
     Ok(outbound)

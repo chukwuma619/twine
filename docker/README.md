@@ -13,6 +13,12 @@ docker build -f docker/Dockerfile -t fiber:local .
 # docker build -f docker/Dockerfile --build-arg FIBER_REF=develop -t fiber:local .
 ```
 
+To build the Twine coordinator daemon image (`twine-daemon`):
+
+```bash
+docker build -f docker/Dockerfile.daemon -t twine-daemon:local .
+```
+
 ## Run the published image
 
 The node's CKB wallet, the two passwords, and how the daemon reaches RPC are in [DEPLOY.md](../DEPLOY.md#ckb-key). Use `nervos/fiber:0.10.1` with this daemon. The key file is 64 hex characters with no `0x` prefix.

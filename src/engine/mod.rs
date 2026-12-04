@@ -1,16 +1,17 @@
 use crate::constant::FIBER_POLL_SECS;
 use crate::db::Db;
 use crate::fiber::FiberRpc;
-use crate::nostr::publish_outbounds;
+use crate::nostr::publish_outbounds_detailed;
 use crate::state::trade_actor;
 use crate::types::{Actor, CANCELED, ClientAction, Envelope, Outbound, Phase};
 use crate::types::{Order, Trade};
 use crate::util::unix_now;
 use anyhow::{Result, anyhow, bail};
 use nostr_sdk::prelude::*;
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 use tracing::warn;
 
 mod hold;
@@ -38,7 +39,10 @@ struct PollHub {
     client: Client,
     keys: Keys,
     polling: Arc<Mutex<HashSet<String>>>,
+    shutdown: Option<watch::Receiver<bool>>,
 }
+
+type TradeLockMap = Arc<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>>;
 
 pub struct Engine<F> {
     pub db: Arc<Db>,
@@ -48,6 +52,7 @@ pub struct Engine<F> {
     /// Percent of the trade the hub collects.
     pub(crate) coordinator: u64,
     polls: Arc<Mutex<Option<PollHub>>>,
+    trade_locks: TradeLockMap,
 }
 
 impl<F> Clone for Engine<F> {
@@ -59,6 +64,7 @@ impl<F> Clone for Engine<F> {
             daemon_pubkey: self.daemon_pubkey.clone(),
             coordinator: self.coordinator,
             polls: self.polls.clone(),
+            trade_locks: self.trade_locks.clone(),
         }
     }
 }
@@ -85,16 +91,18 @@ impl<F: FiberRpc + 'static> Engine<F> {
         self.db.list_solvers()
     }
 
-    pub(crate) fn fiber_announcement(&self) -> Result<Option<Outbound>> {
+    pub(crate) async fn fiber_announcement(&self) -> Result<Option<Outbound>> {
         let Some(pubkey) = self.db.fiber_pubkey()? else {
             return Ok(None);
         };
+        let capacity = self.fiber.hub_capacity().await.ok().flatten();
         Ok(Some(Outbound::FiberNode(
             crate::types::FiberNodeAnnouncement {
                 pubkey,
                 solvers: self.db.list_solvers()?,
                 addresses: self.db.fiber_addresses()?,
                 coordinator: self.coordinator,
+                capacity,
             },
         )))
     }
@@ -120,7 +128,25 @@ impl<F: FiberRpc + 'static> Engine<F> {
             daemon_pubkey: None,
             coordinator: 0,
             polls: Arc::new(Mutex::new(None)),
+            trade_locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub(crate) async fn lock_trade(&self, trade_id: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self.trade_locks.lock().expect("trade locks");
+            if map.len() > 64 {
+                map.retain(|_, weak| weak.strong_count() > 0);
+            }
+            if let Some(existing) = map.get(trade_id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(AsyncMutex::new(()));
+                map.insert(trade_id.to_string(), Arc::downgrade(&created));
+                created
+            }
+        };
+        lock.lock_owned().await
     }
 
     /// Solver notices still waiting on a relay. Each one goes to the solver who took the case.
@@ -162,6 +188,22 @@ impl<F: FiberRpc + 'static> Engine<F> {
             client,
             keys,
             polling,
+            shutdown: None,
+        });
+    }
+
+    pub fn bind_polls_with_shutdown(
+        &self,
+        client: Client,
+        keys: Keys,
+        polling: Arc<Mutex<HashSet<String>>>,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        *self.polls.lock().expect("polls") = Some(PollHub {
+            client,
+            keys,
+            polling,
+            shutdown: Some(shutdown),
         });
     }
 
@@ -183,6 +225,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 hub.keys.clone(),
                 trade_id.to_string(),
                 hub.polling.clone(),
+                hub.shutdown.clone(),
             );
         }
         if phase == Phase::Releasing || phase == Phase::AwaitingInvoice {
@@ -192,6 +235,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 hub.keys,
                 trade_id.to_string(),
                 hub.polling,
+                hub.shutdown,
             );
         }
         Ok(())
@@ -252,7 +296,27 @@ impl<F: FiberRpc + 'static> Engine<F> {
     }
 
     pub async fn handle(&self, sender: &str, envelope: Envelope) -> Result<Vec<Outbound>> {
-        match envelope.client_action() {
+        let action = envelope.client_action();
+        let _trade_guard = if matches!(
+            action,
+            Some(
+                ClientAction::PayoutInvoice
+                    | ClientAction::FiatSent
+                    | ClientAction::Release
+                    | ClientAction::Cancel
+                    | ClientAction::Dispute
+                    | ClientAction::Resolve
+                    | ClientAction::TakeDispute
+            )
+        ) {
+            match envelope.trade_id.as_deref() {
+                Some(trade_id) => Some(self.lock_trade(trade_id).await),
+                None => None,
+            }
+        } else {
+            None
+        };
+        match action {
             Some(ClientAction::NewOrder) => {
                 crate::app::new_order::on_new_order(self, sender, envelope).await
             }
@@ -277,13 +341,13 @@ impl<F: FiberRpc + 'static> Engine<F> {
             }
             Some(ClientAction::MyTrades) => crate::app::my_trades::on_my_trades(self, sender),
             Some(ClientAction::AddSolver) => {
-                crate::app::solver_admin::on_add_solver(self, sender, envelope)
+                crate::app::solver_admin::on_add_solver(self, sender, envelope).await
             }
             Some(ClientAction::RemoveSolver) => {
-                crate::app::solver_admin::on_remove_solver(self, sender, envelope)
+                crate::app::solver_admin::on_remove_solver(self, sender, envelope).await
             }
             Some(ClientAction::SetSolver) => {
-                crate::app::solver_admin::on_set_solver(self, sender, envelope)
+                crate::app::solver_admin::on_set_solver(self, sender, envelope).await
             }
             Some(ClientAction::TakeDispute) => {
                 crate::app::take_dispute::on_take_dispute(self, sender, envelope)
@@ -340,6 +404,9 @@ impl<F: FiberRpc + 'static> Engine<F> {
         let Some(trade) = self.db.get_trade(trade_id)? else {
             bail!("trade {trade_id} not found");
         };
+        if trade.phase()? == Phase::Releasing {
+            return Ok(Ok(()));
+        }
         Ok(Err(release_refusal(&trade, now).unwrap_or(
             "release is only valid after fiat is sent or during a dispute",
         )))
@@ -379,6 +446,7 @@ impl<F: FiberRpc + 'static> Engine<F> {
         keys: Keys,
         trade_id: String,
         polling: Arc<Mutex<HashSet<String>>>,
+        mut shutdown: Option<watch::Receiver<bool>>,
     ) {
         let key = match kind {
             PollKind::Hold => format!("hold:{trade_id}"),
@@ -390,6 +458,9 @@ impl<F: FiberRpc + 'static> Engine<F> {
         let engine = self.clone();
         tokio::spawn(async move {
             loop {
+                if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    break;
+                }
                 let result = match kind {
                     PollKind::Hold => engine.on_hold_status(&trade_id).await,
                     PollKind::Payout => engine.on_payout_status(&trade_id).await,
@@ -397,7 +468,16 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 match result {
                     Ok(outbound) => {
                         if !outbound.is_empty() {
-                            let _ = publish_outbounds(&client, &keys, &outbound).await;
+                            let (succeeded, failed) =
+                                publish_outbounds_detailed(&client, &keys, &outbound).await;
+                            if let Err(error) = engine.note_evidence_delivered(&succeeded) {
+                                warn!(%error, trade_id, "note evidence delivered failed");
+                            }
+                            if !failed.is_empty()
+                                && let Err(error) = engine.db.enqueue_outbounds(&failed)
+                            {
+                                warn!(%error, trade_id, "failed to enqueue unsent outbounds");
+                            }
                         }
                     }
                     Err(error) => warn!(%error, trade_id, ?kind, "fiber poll"),
@@ -417,7 +497,19 @@ impl<F: FiberRpc + 'static> Engine<F> {
                 if !stay {
                     break;
                 }
-                tokio::time::sleep(Duration::from_secs(FIBER_POLL_SECS)).await;
+                match shutdown.as_mut() {
+                    Some(rx) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(FIBER_POLL_SECS)) => {}
+                            _ = rx.changed() => {
+                                if *rx.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    None => tokio::time::sleep(Duration::from_secs(FIBER_POLL_SECS)).await,
+                }
             }
             polling.lock().expect("poll").remove(&key);
         });

@@ -19,6 +19,7 @@ use tracing::warn;
 
 impl<F: FiberRpc + 'static> Engine<F> {
     pub async fn on_hold_status(&self, trade_id: &str) -> Result<Vec<Outbound>> {
+        let _trade_guard = self.lock_trade(trade_id).await;
         let Some(mut trade) = self.db.get_trade(trade_id)? else {
             bail!("trade {trade_id} not found");
         };
@@ -41,10 +42,9 @@ impl<F: FiberRpc + 'static> Engine<F> {
         // successful payout during release should settle locally before we expire.
         if status == InvoiceStatus::Paid
             && matches!(phase, Phase::Releasing | Phase::AwaitingInvoice)
+            && let Some(outbound) = self.finish_hold_after_payout(&trade).await?
         {
-            if let Some(outbound) = self.finish_hold_after_payout(&trade).await? {
-                return Ok(outbound);
-            }
+            return Ok(outbound);
         }
         if status == InvoiceStatus::Expired {
             if matches!(phase, Phase::Releasing | Phase::AwaitingInvoice) {
@@ -311,8 +311,13 @@ impl<F: FiberRpc + 'static> Engine<F> {
                     %error,
                     "payout succeeded but hold is Expired; marking settled without Fiber settle"
                 );
-                self.db
-                    .set_trade_state(&trade.id, Phase::Settled.as_str())?;
+                if !self.db.transition_trade_state(
+                    &trade.id,
+                    &[Phase::Releasing],
+                    Phase::Settled,
+                )? {
+                    return Ok(Some(Vec::new()));
+                }
                 Ok(Some(party_replies(
                     &trade,
                     Envelope::new(SETTLED).with_trade(&trade.id),

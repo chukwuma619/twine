@@ -19,6 +19,7 @@ use tracing::warn;
 
 impl<F: FiberRpc + 'static> Engine<F> {
     pub async fn on_payout_status(&self, trade_id: &str) -> Result<Vec<Outbound>> {
+        let _trade_guard = self.lock_trade(trade_id).await;
         let Some(mut trade) = self.db.get_trade(trade_id)? else {
             bail!("trade {trade_id} not found");
         };
@@ -399,7 +400,12 @@ impl<F: FiberRpc + 'static> Engine<F> {
         // force-close of a commitment that still holds the HTLC needs this preimage.
         match apply_release_succeeded(Phase::Releasing) {
             Decision::Ok(phase) => {
-                self.db.set_trade_state(&trade.id, phase.as_str())?;
+                if !self
+                    .db
+                    .transition_trade_state(&trade.id, &[Phase::Releasing], phase)?
+                {
+                    return Ok(Vec::new());
+                }
                 if preimage.is_some()
                     && let Err(error) = self.db.delete_preimage(payment_hash)
                 {
@@ -423,10 +429,15 @@ impl<F: FiberRpc + 'static> Engine<F> {
     pub(super) fn fail_payout(&self, trade: &Trade, reason: &str) -> Result<Vec<Outbound>> {
         match apply_release_failed(Phase::Releasing) {
             Decision::Ok(phase) => {
+                if !self
+                    .db
+                    .transition_trade_state(&trade.id, &[Phase::Releasing], phase)?
+                {
+                    return Ok(Vec::new());
+                }
                 if let Some(invoice) = &trade.payout_invoice {
                     self.db.set_payout(&trade.id, invoice, None)?;
                 }
-                self.db.set_trade_state(&trade.id, phase.as_str())?;
                 let envelope = Envelope::new(NEW_INVOICE)
                     .with_trade(&trade.id)
                     .with_payload(NewInvoicePayload {

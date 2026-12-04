@@ -86,44 +86,29 @@ pub(crate) async fn on_fiat_sent<F: FiberRpc + 'static>(
                 return Ok(Vec::new());
             }
             // Route recovery before seller/solver release must not start payout.
-            let phase = if phase == Phase::Releasing {
-                Phase::FiatSent
-            } else {
-                phase
-            };
-            if phase == Phase::FiatSent {
-                let first_report = trade.fiat_sent_at.is_none();
-                let now = trade.fiat_sent_at.unwrap_or_else(unix_now);
-                engine.db.mark_fiat_sent(&trade.id, now)?;
-                engine.watch(&trade.id)?;
-                let mut outbound = party_replies(
-                    &trade,
-                    Envelope::new(FIAT_SENT_OK)
-                        .with_trade(&trade.id)
-                        .with_payload(FiatSentOkPayload {
-                            release_by: now.saturating_add(crate::constant::RELEASE_GRACE_SECS),
-                            solver_window_secs: SOLVER_WINDOW_SECS,
-                        })?,
-                );
-                if phase == Phase::FiatSent {
-                    let Some(fresh) = engine.db.get_trade(&trade_id)? else {
-                        return Ok(vec![cant_do(sender, Some(trade_id), "trade not found")]);
-                    };
-                    if let Some(mut route) = engine.route_after_fiat_sent(&fresh).await? {
-                        if !first_report {
-                            outbound.clear();
-                        }
-                        outbound.append(&mut route);
-                    }
-                }
-                return Ok(outbound);
-            }
-            engine.db.set_trade_state(&trade.id, phase.as_str())?;
+            let first_report = trade.fiat_sent_at.is_none();
+            let now = trade.fiat_sent_at.unwrap_or_else(unix_now);
+            engine.db.mark_fiat_sent(&trade.id, now)?;
             engine.watch(&trade.id)?;
-            Ok(party_replies(
+            let mut outbound = party_replies(
                 &trade,
-                Envelope::new(FIAT_SENT_OK).with_trade(&trade.id),
-            ))
+                Envelope::new(FIAT_SENT_OK)
+                    .with_trade(&trade.id)
+                    .with_payload(FiatSentOkPayload {
+                        release_by: now.saturating_add(crate::constant::RELEASE_GRACE_SECS),
+                        solver_window_secs: SOLVER_WINDOW_SECS,
+                    })?,
+            );
+            let Some(fresh) = engine.db.get_trade(&trade_id)? else {
+                return Ok(vec![cant_do(sender, Some(trade_id), "trade not found")]);
+            };
+            if let Some(mut route) = engine.route_after_fiat_sent(&fresh).await? {
+                if !first_report {
+                    outbound.clear();
+                }
+                outbound.append(&mut route);
+            }
+            Ok(outbound)
         }
         crate::types::Decision::Reject(reason) => Ok(vec![cant_do(sender, Some(trade_id), reason)]),
         crate::types::Decision::NoOp => Ok(Vec::new()),

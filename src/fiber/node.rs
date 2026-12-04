@@ -3,12 +3,42 @@ use super::invoice::same_hash;
 use crate::util::fiber_addr_is_reachable;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiberNodeInfo {
     pub pubkey: String,
     pub addresses: Vec<String>,
+}
+
+/// Public CKB channel capacity summary for kind `31421`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HubCapacity {
+    #[serde(with = "shannons_string")]
+    pub max_outbound_shannons: u128,
+    #[serde(with = "shannons_string")]
+    pub total_outbound_shannons: u128,
+    #[serde(with = "shannons_string")]
+    pub max_inbound_shannons: u128,
+    #[serde(with = "shannons_string")]
+    pub total_inbound_shannons: u128,
+    pub open_channels: usize,
+}
+
+mod shannons_string {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.trim()
+            .parse::<u128>()
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// Live inbound hold TLC and the channel delay used to claim it.
@@ -25,6 +55,9 @@ pub trait NodeRpc: Send + Sync {
         Ok(self.node_info().await?.pubkey)
     }
     async fn inbound_hold(&self, payment_hash: &str) -> Result<Option<InboundHold>>;
+    async fn hub_capacity(&self) -> Result<Option<HubCapacity>> {
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -34,14 +67,66 @@ impl NodeRpc for HttpFiber {
     }
 
     async fn inbound_hold(&self, payment_hash: &str) -> Result<Option<InboundHold>> {
-        let result = self
-            .call(
-                "list_channels",
-                Some(serde_json::json!({ "include_closed": true })),
-            )
-            .await?;
-        Ok(earliest_inbound_hold(&result, payment_hash))
+        let open = self.list_channels_cached(false).await?;
+        if let Some(hold) = earliest_inbound_hold(&open, payment_hash) {
+            return Ok(Some(hold));
+        }
+        let all = self.list_channels_cached(true).await?;
+        Ok(earliest_inbound_hold(&all, payment_hash))
     }
+
+    async fn hub_capacity(&self) -> Result<Option<HubCapacity>> {
+        let open = self.list_channels_cached(false).await?;
+        Ok(Some(parse_hub_capacity(&open)))
+    }
+}
+
+pub fn parse_hub_capacity(channels: &Value) -> HubCapacity {
+    let mut cap = HubCapacity::default();
+    let Some(rows) = channels.get("channels").and_then(Value::as_array) else {
+        return cap;
+    };
+    for channel in rows {
+        let ready = channel
+            .pointer("/state/state_name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| name == "ChannelReady");
+        if !ready {
+            continue;
+        }
+        if channel
+            .get("funding_udt_type_script")
+            .is_some_and(|udt| !udt.is_null())
+        {
+            continue;
+        }
+        let outbound = channel
+            .get("local_balance")
+            .and_then(hex_or_u128)
+            .unwrap_or(0);
+        let inbound = channel
+            .get("remote_balance")
+            .and_then(hex_or_u128)
+            .unwrap_or(0);
+        cap.open_channels += 1;
+        cap.max_outbound_shannons = cap.max_outbound_shannons.max(outbound);
+        cap.total_outbound_shannons = cap.total_outbound_shannons.saturating_add(outbound);
+        cap.max_inbound_shannons = cap.max_inbound_shannons.max(inbound);
+        cap.total_inbound_shannons = cap.total_inbound_shannons.saturating_add(inbound);
+    }
+    cap
+}
+
+fn hex_or_u128(value: &Value) -> Option<u128> {
+    if let Some(number) = value.as_u64() {
+        return Some(u128::from(number));
+    }
+    let text = value.as_str()?.trim();
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    u128::from_str_radix(digits, 16).ok()
 }
 
 fn earliest_inbound_hold(channels: &Value, payment_hash: &str) -> Option<InboundHold> {
@@ -213,5 +298,41 @@ mod tests {
             crate::util::claim_margin_ms(Some(0x1b77400))
         );
         assert!(earliest_inbound_hold(&channels, "0xother").is_none());
+    }
+
+    #[test]
+    fn parse_hub_capacity_sums_ready_ckb_channels_only() {
+        let channels = json!({
+            "channels": [
+                {
+                    "state": { "state_name": "ChannelReady" },
+                    "local_balance": "0x12a05f200",
+                    "remote_balance": "0x5f5e100",
+                    "funding_udt_type_script": null
+                },
+                {
+                    "state": { "state_name": "ChannelReady" },
+                    "local_balance": "0x2540be400",
+                    "remote_balance": "0x3b9aca00"
+                },
+                {
+                    "state": { "state_name": "Closed" },
+                    "local_balance": "0x3b9aca00",
+                    "remote_balance": "0x3b9aca00"
+                },
+                {
+                    "state": { "state_name": "ChannelReady" },
+                    "local_balance": "0x3b9aca00",
+                    "remote_balance": "0x3b9aca00",
+                    "funding_udt_type_script": { "code_hash": "0x01" }
+                }
+            ]
+        });
+        let cap = parse_hub_capacity(&channels);
+        assert_eq!(cap.open_channels, 2);
+        assert_eq!(cap.max_outbound_shannons, 10_000_000_000);
+        assert_eq!(cap.total_outbound_shannons, 15_000_000_000);
+        assert_eq!(cap.max_inbound_shannons, 1_000_000_000);
+        assert_eq!(cap.total_inbound_shannons, 1_100_000_000);
     }
 }

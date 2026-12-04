@@ -2,10 +2,11 @@ use crate::constant::{
     CKB_RATES_TAG, FIBER_NODE_TAG, KIND_ACTION, KIND_CKB_RATES, KIND_FIBER_NODE, KIND_ORDER,
     KIND_TRADE_RECORD,
 };
+use crate::fiber::HubCapacity;
 use crate::price::CkbRates;
 use crate::types::Envelope;
 use crate::types::{Outbound, PublicOrder, PublishedSolver, TradeRecord};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use nostr::nips::nip59::{GiftWrapBuilder, UnwrappedGift};
 use nostr_sdk::prelude::*;
 use std::collections::BTreeSet;
@@ -115,6 +116,8 @@ fn is_action_filter(filter: &Filter, daemon: &PublicKey) -> bool {
 }
 
 /// Subscribes any connected relay that is missing the action filter.
+/// The filter has no `since`. Processed ids are kept, so a late relay replay
+/// is ignored instead of skipped or applied twice.
 pub async fn ensure_action_subscription(client: &Client, daemon: PublicKey) -> Result<()> {
     let id = action_subscription_id();
     let existing = client.subscriptions().await;
@@ -197,35 +200,65 @@ fn seal_reply(keys: &Keys, recipient: PublicKey, envelope: &Envelope) -> Result<
     Ok(GiftWrapBuilder::new(recipient, rumor).finalize(keys)?)
 }
 
-pub async fn publish_outbounds(client: &Client, keys: &Keys, outbound: &[Outbound]) -> Result<()> {
-    for item in outbound {
-        match item {
-            Outbound::Reply { to, envelope } => {
-                let recipient = PublicKey::parse(to)?;
-                let event = seal_reply(keys, recipient, envelope)?;
-                publish_event(client, &event).await?;
-            }
-            Outbound::PublicOrder(order) => {
-                let event = public_order_event(keys, order)?;
-                publish_event(client, &event).await?;
-            }
-            Outbound::TradeRecord(record) => {
-                let event = trade_record_event(keys, record)?;
-                publish_event(client, &event).await?;
-            }
-            Outbound::FiberNode(announcement) => {
-                let event = fiber_node_event(
-                    keys,
-                    &announcement.pubkey,
-                    &announcement.solvers,
-                    &announcement.addresses,
-                    announcement.coordinator,
-                )?;
-                publish_event(client, &event).await?;
-            }
+pub async fn publish_one_outbound(client: &Client, keys: &Keys, item: &Outbound) -> Result<()> {
+    match item {
+        Outbound::Reply { to, envelope } => {
+            let recipient = PublicKey::parse(to)?;
+            let event = seal_reply(keys, recipient, envelope)?;
+            publish_event(client, &event).await?;
+        }
+        Outbound::PublicOrder(order) => {
+            let event = public_order_event(keys, order)?;
+            publish_event(client, &event).await?;
+        }
+        Outbound::TradeRecord(record) => {
+            let event = trade_record_event(keys, record)?;
+            publish_event(client, &event).await?;
+        }
+        Outbound::FiberNode(announcement) => {
+            let event = fiber_node_event(
+                keys,
+                &announcement.pubkey,
+                &announcement.solvers,
+                &announcement.addresses,
+                announcement.coordinator,
+                announcement.capacity.as_ref(),
+            )?;
+            publish_event(client, &event).await?;
         }
     }
     Ok(())
+}
+
+pub async fn publish_outbounds_detailed(
+    client: &Client,
+    keys: &Keys,
+    outbound: &[Outbound],
+) -> (Vec<Outbound>, Vec<Outbound>) {
+    let mut succeeded = Vec::new();
+    let mut failed = Vec::new();
+    for item in outbound {
+        match publish_one_outbound(client, keys, item).await {
+            Ok(()) => succeeded.push(item.clone()),
+            Err(error) => {
+                warn!(%error, "publish failed for outbound item");
+                failed.push(item.clone());
+            }
+        }
+    }
+    (succeeded, failed)
+}
+
+pub async fn publish_outbounds(client: &Client, keys: &Keys, outbound: &[Outbound]) -> Result<()> {
+    let (_, failed) = publish_outbounds_detailed(client, keys, outbound).await;
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "failed to publish {} outbound item(s)",
+            failed.len()
+        ))
+    }
 }
 
 pub fn trade_record_event(keys: &Keys, record: &TradeRecord) -> Result<Event> {
@@ -301,6 +334,7 @@ pub fn fiber_node_event(
     solvers: &[PublishedSolver],
     addresses: &[String],
     coordinator: u64,
+    capacity: Option<&HubCapacity>,
 ) -> Result<Event> {
     let pubkey = pubkey.trim();
     if pubkey.is_empty() {
@@ -316,14 +350,17 @@ pub fn fiber_node_event(
         .filter(|addr| !addr.is_empty())
         .collect();
     let window = (!solvers.is_empty()).then_some(crate::constant::SOLVER_WINDOW_SECS);
-    let content = serde_json::json!({
+    let mut body = serde_json::json!({
         "pubkey": pubkey,
         "solver": solvers,
         "solver_window_secs": window,
         "addresses": addresses,
         "coordinator": coordinator,
-    })
-    .to_string();
+    });
+    if let Some(capacity) = capacity {
+        body["capacity"] = serde_json::to_value(capacity)?;
+    }
+    let content = body.to_string();
     Ok(EventBuilder::new(Kind::from(KIND_FIBER_NODE), content)
         .tag(Tag::identifier(FIBER_NODE_TAG))
         .finalize(keys)?)
@@ -359,7 +396,7 @@ mod tests {
 
         let keys = Keys::generate();
         let mut rates = BTreeMap::new();
-        rates.insert("USD".to_string(), "6.4".to_string());
+        rates.insert("GBP".to_string(), "6.4".to_string());
         rates.insert("USD".to_string(), "0.0028".to_string());
         let event = ckb_rates_event(
             &keys,
@@ -373,7 +410,7 @@ mod tests {
         assert_eq!(event.tags.identifier().as_deref(), Some(CKB_RATES_TAG));
         let content: serde_json::Value = serde_json::from_str(&event.content).unwrap();
         assert_eq!(content["published_at"], 1_700_000_000);
-        assert_eq!(content["rates"]["USD"], "6.4");
+        assert_eq!(content["rates"]["GBP"], "6.4");
         assert_eq!(content["rates"]["USD"], "0.0028");
         assert!(event.verify().is_ok());
     }
@@ -445,7 +482,7 @@ mod tests {
     #[test]
     fn fiber_node_event_is_signed_by_the_daemon() {
         let keys = Keys::generate();
-        let event = fiber_node_event(&keys, " 02abc ", &[], &[], 0).unwrap();
+        let event = fiber_node_event(&keys, " 02abc ", &[], &[], 0, None).unwrap();
         event.verify().unwrap();
         assert_eq!(event.kind, Kind::from(KIND_FIBER_NODE));
         assert!(event.tags.iter().any(|tag| {
@@ -457,6 +494,7 @@ mod tests {
         assert!(body["solver"].as_array().unwrap().is_empty());
         assert!(body["solver_window_secs"].is_null());
         assert_eq!(body["coordinator"], 0);
+        assert!(body.get("capacity").is_none());
         let with_solver = fiber_node_event(
             &keys,
             "02abc",
@@ -466,6 +504,13 @@ mod tests {
             }],
             &["/ip4/1.2.3.4/tcp/8228".into()],
             10,
+            Some(&HubCapacity {
+                max_outbound_shannons: 500_000_000_000,
+                total_outbound_shannons: 750_000_000_000,
+                max_inbound_shannons: 250_000_000_000,
+                total_inbound_shannons: 300_000_000_000,
+                open_channels: 2,
+            }),
         )
         .unwrap();
         let solved: serde_json::Value = serde_json::from_str(with_solver.content.as_str()).unwrap();
@@ -480,6 +525,14 @@ mod tests {
         );
         assert_eq!(solved["addresses"][0], "/ip4/1.2.3.4/tcp/8228");
         assert_eq!(solved["coordinator"], 10);
-        assert!(fiber_node_event(&keys, " ", &[], &[], 0).is_err());
+        assert_eq!(solved["capacity"]["max_outbound_shannons"], "500000000000");
+        assert_eq!(
+            solved["capacity"]["total_outbound_shannons"],
+            "750000000000"
+        );
+        assert_eq!(solved["capacity"]["max_inbound_shannons"], "250000000000");
+        assert_eq!(solved["capacity"]["total_inbound_shannons"], "300000000000");
+        assert_eq!(solved["capacity"]["open_channels"], 2);
+        assert!(fiber_node_event(&keys, " ", &[], &[], 0, None).is_err());
     }
 }

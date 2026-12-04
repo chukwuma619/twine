@@ -12,4 +12,5 @@ mod util;
 
 pub use constant::CKB_RATE_POLL_SECS;
 pub use env::Config;
+pub use fiber::HubCapacity;
 pub use types::{Phase, PublishedSolver};

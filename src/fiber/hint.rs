@@ -256,6 +256,7 @@ pub(crate) mod test_invoice {
     use std::io::Cursor;
 
     /// Test invoice with attr 10. Signature is zeros (decoder does not verify it).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_hinted_invoice(
         hrp: &str,
         timestamp_ms: u128,

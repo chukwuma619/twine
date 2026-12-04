@@ -1,9 +1,9 @@
 use super::orders::add_available;
-use super::{Db, read_shannons, read_u64};
+use super::{Db, current_action_event, read_shannons, read_u64};
 use crate::types::{OrderStatus, Phase, Trade};
 use crate::util::i64_from_shannons;
 use anyhow::{Context, Result, bail};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 const TRADE_COLUMNS: &str = "id, order_id, seller_nostr, seller_fiber, buyer_nostr, buyer_fiber, \
      fiat_amount, shannons, state, hold_payment_hash, hold_invoice, payout_invoice, \
@@ -13,12 +13,19 @@ const TRADE_COLUMNS: &str = "id, order_id, seller_nostr, seller_fiber, buyer_nos
      dispute_status, dispute_by, resolution, seal_challenge, coordinator";
 
 impl Db {
-    /// Debit the order and insert the trade. The hold hash may still be empty.
-    /// The buyer's preimage is never stored here.
-    pub fn commit_take(&self, trade: &Trade) -> Result<()> {
+    /// Debit the order and insert the trade, or return the trade this gift wrap
+    /// already inserted. A replay does not debit twice. The hold hash may still
+    /// be empty. The buyer's preimage is never stored here.
+    pub fn commit_take(&self, trade: &Trade) -> Result<Trade> {
+        let source = current_action_event();
         let shannons = i64_from_shannons(trade.shannons)?;
         let conn = self.conn.lock().expect("db");
         let tx = conn.unchecked_transaction()?;
+        if let Some(event_id) = source.as_deref()
+            && let Some(existing) = trade_by_source(&tx, event_id)?
+        {
+            return Ok(existing);
+        }
         let open: i64 = tx.query_row(
             "SELECT COUNT(*) FROM trades
              WHERE order_id = ?1 AND state NOT IN (?2, ?3, ?4)",
@@ -47,8 +54,8 @@ impl Db {
                 fiat_amount, shannons, state, hold_payment_hash, hold_invoice,
                 payout_invoice, payout_payment_hash, hold_received_at, hold_created_at,
                 buyer_fiber_addr, hold_expires_at_ms, claim_margin_ms, final_tlc_expiry_delta_ms,
-                coordinator
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                coordinator, source_event
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 trade.id,
                 trade.order_id,
@@ -78,10 +85,11 @@ impl Db {
                     .transpose()
                     .context("final tlc expiry delta does not fit sqlite")?,
                 i64::try_from(trade.coordinator).context("coordinator does not fit sqlite")?,
+                source,
             ],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(trade.clone())
     }
 
     pub fn rollback_take(
@@ -222,10 +230,27 @@ impl Db {
     }
 
     pub fn open_trade_for_order(&self, order_id: &str) -> Result<Option<Trade>> {
-        Ok(self
-            .trades_in_states(Phase::open_phases())?
-            .into_iter()
-            .find(|trade| trade.order_id == order_id))
+        let states: Vec<&str> = Phase::open_phases()
+            .iter()
+            .map(|phase| phase.as_str())
+            .collect();
+        let marks = vec!["?"; states.len()].join(",");
+        let sql = format!(
+            "SELECT {TRADE_COLUMNS} FROM trades WHERE order_id = ? AND state IN ({marks}) LIMIT 1"
+        );
+        let mut values: Vec<&dyn rusqlite::ToSql> = vec![&order_id];
+        for state in &states {
+            values.push(state);
+        }
+        let conn = self.conn.lock().expect("db");
+        let mut stmt = conn.prepare(&sql)?;
+        let trade = stmt
+            .query_row(
+                rusqlite::params_from_iter(values.iter().copied()),
+                row_to_trade,
+            )
+            .optional()?;
+        Ok(trade)
     }
 
     pub fn trades_in_states(&self, phases: &[Phase]) -> Result<Vec<Trade>> {
@@ -578,6 +603,80 @@ impl Db {
         Ok(())
     }
 
+    pub fn transition_trade_state(
+        &self,
+        id: &str,
+        allowed_from: &[Phase],
+        to: Phase,
+    ) -> Result<bool> {
+        if allowed_from.is_empty() {
+            return Ok(false);
+        }
+        let marks = vec!["?"; allowed_from.len()].join(",");
+        let sql = format!("UPDATE trades SET state = ? WHERE id = ? AND state IN ({marks})");
+        let to_str = to.as_str();
+        let from_strs: Vec<&str> = allowed_from.iter().map(|phase| phase.as_str()).collect();
+        let mut values: Vec<&dyn rusqlite::ToSql> = vec![&to_str, &id];
+        for state in &from_strs {
+            values.push(state);
+        }
+        let conn = self.conn.lock().expect("db");
+        let updated = conn.execute(&sql, rusqlite::params_from_iter(values.iter().copied()))?;
+        if updated == 1 {
+            return Ok(true);
+        }
+        let found: Option<String> = conn
+            .query_row("SELECT id FROM trades WHERE id = ?1", params![id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if found.is_none() {
+            bail!("trade {id} not found");
+        }
+        Ok(false)
+    }
+
+    pub fn bind_hold_and_payout(
+        &self,
+        id: &str,
+        payment_hash: &str,
+        hold_invoice: &str,
+        created_at: i64,
+        payout_invoice: &str,
+        final_delta_ms: u64,
+    ) -> Result<()> {
+        let final_delta =
+            i64::try_from(final_delta_ms).context("final tlc expiry delta does not fit sqlite")?;
+        let conn = self.conn.lock().expect("db");
+        let tx = conn.unchecked_transaction()?;
+        let updated = tx.execute(
+            "UPDATE trades
+             SET hold_payment_hash = ?1,
+                 hold_invoice = ?2,
+                 hold_created_at = ?3,
+                 payout_invoice = ?4,
+                 payout_payment_hash = NULL,
+                 final_tlc_expiry_delta_ms = ?5,
+                 state = ?6
+             WHERE id = ?7 AND state = ?8",
+            params![
+                payment_hash,
+                hold_invoice,
+                created_at,
+                payout_invoice,
+                final_delta,
+                Phase::WaitingHold.as_str(),
+                id,
+                Phase::WaitingInvoice.as_str(),
+            ],
+        )?;
+        if updated != 1 {
+            bail!("trade {id} is no longer waiting for an invoice");
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn set_hold_received_at(&self, id: &str, at: i64) -> Result<()> {
         let conn = self.conn.lock().expect("db");
         conn.execute(
@@ -722,6 +821,13 @@ impl Db {
         conn.execute("DELETE FROM trades WHERE id = ?1", params![id])?;
         Ok(())
     }
+}
+
+fn trade_by_source(conn: &Connection, event_id: &str) -> Result<Option<Trade>> {
+    let sql = format!("SELECT {TRADE_COLUMNS} FROM trades WHERE source_event = ?1");
+    conn.query_row(&sql, params![event_id], row_to_trade)
+        .optional()
+        .map_err(Into::into)
 }
 
 fn row_to_trade(row: &rusqlite::Row<'_>) -> rusqlite::Result<Trade> {

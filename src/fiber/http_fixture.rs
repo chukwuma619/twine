@@ -392,3 +392,51 @@ async fn trampoline_fee_cap_uses_the_fiber_amount() {
     assert_ne!(params["max_fee_amount"], hrp["max_fee_amount"]);
     assert_eq!(params["invoice"], invoice);
 }
+
+#[tokio::test]
+async fn list_channels_fixture_drives_capacity_and_open_first_inbound_hold() {
+    let fixture = Fixture::serve(|request| match request["method"].as_str().unwrap_or("") {
+        "list_channels" => {
+            let include_closed = request["params"][0]["include_closed"]
+                .as_bool()
+                .unwrap_or(false);
+            if include_closed {
+                rpc_ok(json!({
+                    "channels": [{
+                        "state": { "state_name": "Closed" },
+                        "tlc_expiry_delta": "0x1b77400",
+                        "pending_tlcs": [{
+                            "payment_hash": PAYMENT_HASH,
+                            "expiry": "0x64",
+                            "status": { "Inbound": "Committed" }
+                        }]
+                    }]
+                }))
+            } else {
+                rpc_ok(json!({
+                    "channels": [{
+                        "state": { "state_name": "ChannelReady" },
+                        "local_balance": "0x2540be400",
+                        "remote_balance": "0x5f5e100",
+                        "tlc_expiry_delta": "0x1b77400",
+                        "pending_tlcs": []
+                    }]
+                }))
+            }
+        }
+        other => panic!("unexpected method {other}"),
+    });
+    let fiber = fixture.fiber();
+    let cap = fiber.hub_capacity().await.unwrap().unwrap();
+    assert_eq!(cap.open_channels, 1);
+    assert_eq!(cap.max_outbound_shannons, 10_000_000_000);
+    assert_eq!(cap.max_inbound_shannons, 100_000_000);
+
+    // Falls back to include_closed=true when open channels do not contain the hold.
+    let hold = fiber.inbound_hold(PAYMENT_HASH).await.unwrap().unwrap();
+    assert_eq!(hold.expires_at_ms, 0x64);
+    let seen = fixture.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].body["params"][0]["include_closed"], false);
+    assert_eq!(seen[1].body["params"][0]["include_closed"], true);
+}

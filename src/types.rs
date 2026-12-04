@@ -394,13 +394,15 @@ pub struct PublishedSolver {
     pub permission: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FiberNodeAnnouncement {
     pub pubkey: String,
     pub solvers: Vec<PublishedSolver>,
     pub addresses: Vec<String>,
     /// Percent collected on a trade.
     pub coordinator: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<crate::fiber::HubCapacity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,7 +451,7 @@ pub struct CantDoPayload {
     pub reason: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Outbound {
     Reply { to: String, envelope: Envelope },
     PublicOrder(PublicOrder),
@@ -655,6 +657,9 @@ impl TradeSnapshot {
         payment_method: &str,
         solver: Option<String>,
     ) -> Self {
+        let terminal = trade.phase().ok().is_some_and(|phase| {
+            matches!(phase, Phase::Settled | Phase::Canceled | Phase::Expired)
+        });
         Self {
             trade_id: trade.id.clone(),
             order_id: trade.order_id.clone(),
@@ -665,8 +670,16 @@ impl TradeSnapshot {
             fiat_currency: fiat_currency.to_string(),
             amount_shannons: trade.shannons.to_string(),
             reference: trade.id.clone(),
-            hold_invoice: trade.hold_invoice.clone(),
-            payout_invoice: trade.payout_invoice.clone(),
+            hold_invoice: if terminal {
+                None
+            } else {
+                trade.hold_invoice.clone()
+            },
+            payout_invoice: if terminal {
+                None
+            } else {
+                trade.payout_invoice.clone()
+            },
             lock_by: trade.lock_by(),
             hold_ends_at: trade.hold_ends_at(hold_secs),
             pay_by: trade.pay_by(),
@@ -687,6 +700,7 @@ pub struct TradesPayload {
     pub trades: Vec<TradeSnapshot>,
 }
 
+#[derive(Clone, Debug)]
 pub struct Order {
     pub id: String,
     pub side: String,
@@ -726,6 +740,7 @@ impl Order {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct Trade {
     pub id: String,
     pub order_id: String,

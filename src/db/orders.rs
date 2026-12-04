@@ -1,19 +1,26 @@
-use super::{Db, read_shannons, read_u64};
+use super::{Db, current_action_event, read_shannons, read_u64};
 use crate::types::{Order, OrderStatus, Phase};
 use crate::util::i64_from_shannons;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 
 impl Db {
-    pub fn insert_order(&self, order: &Order) -> Result<()> {
+    /// Insert `order`, or return the order this gift wrap already inserted.
+    pub fn insert_order(&self, order: &Order) -> Result<Order> {
+        let source = current_action_event();
         let conn = self.conn.lock().expect("db");
         let tx = conn.unchecked_transaction()?;
+        if let Some(event_id) = source.as_deref()
+            && let Some(existing) = order_by_source(&tx, event_id)?
+        {
+            return Ok(existing);
+        }
         tx.execute(
             "INSERT INTO orders (
                 id, side, maker_nostr, maker_fiber,
                 available_shannons, fiat_currency, price_per_ckb, min, max,
-                status, hold_secs, payment_method
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                status, hold_secs, payment_method, source_event
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 order.id,
                 order.side,
@@ -27,10 +34,11 @@ impl Db {
                 order.status,
                 i64::try_from(order.hold_secs).context("hold does not fit sqlite integer")?,
                 order.payment_method,
+                source,
             ],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(order.clone())
     }
 
     pub fn get_order(&self, id: &str) -> Result<Option<Order>> {
@@ -68,18 +76,42 @@ impl Db {
     }
 
     pub fn orders(&self) -> Result<Vec<Order>> {
-        let ids = {
-            let conn = self.conn.lock().expect("db");
-            let mut stmt = conn.prepare("SELECT id FROM orders ORDER BY id")?;
-            stmt.query_map([], |row| row.get(0))?
-                .collect::<Result<Vec<String>, _>>()?
-        };
-        ids.iter()
-            .map(|id| {
-                self.get_order(id)?
-                    .with_context(|| format!("order {id} disappeared"))
+        let states = open_states();
+        let marks = vec!["?"; states.len()].join(",");
+        let sql = format!(
+            "SELECT o.id, o.side, o.maker_nostr, o.maker_fiber,
+                    o.available_shannons, o.fiat_currency, o.price_per_ckb, o.min, o.max,
+                    o.status, o.hold_secs, o.payment_method,
+                    COALESCE(SUM(CASE WHEN t.state IN ({marks}) THEN t.shannons ELSE 0 END), 0)
+             FROM orders o
+             LEFT JOIN trades t ON t.order_id = o.id
+             GROUP BY o.id
+             ORDER BY o.id"
+        );
+        let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(states.len());
+        for state in &states {
+            values.push(state);
+        }
+        let conn = self.conn.lock().expect("db");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter().copied()), |row| {
+            Ok(Order {
+                id: row.get(0)?,
+                side: row.get(1)?,
+                maker_nostr: row.get(2)?,
+                maker_fiber: row.get(3)?,
+                available_shannons: read_shannons(row.get(4)?, 4)?,
+                fiat_currency: row.get(5)?,
+                price_per_ckb: row.get(6)?,
+                min: row.get(7)?,
+                max: row.get(8)?,
+                status: row.get(9)?,
+                hold_secs: read_u64(row.get(10)?, 10)?,
+                reserved_shannons: read_shannons(row.get(12)?, 12)?,
+                payment_method: row.get(11)?,
             })
-            .collect()
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// Mark an order canceled only while it has no open trade, and clear the book.
@@ -110,6 +142,39 @@ impl Db {
         }
         bail!("order is not open");
     }
+}
+
+fn order_by_source(conn: &Connection, event_id: &str) -> Result<Option<Order>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, side, maker_nostr, maker_fiber,
+                available_shannons, fiat_currency, price_per_ckb, min, max,
+                status, hold_secs, payment_method
+         FROM orders WHERE source_event = ?1",
+    )?;
+    let order = stmt
+        .query_row(params![event_id], |row| {
+            Ok(Order {
+                id: row.get(0)?,
+                side: row.get(1)?,
+                maker_nostr: row.get(2)?,
+                maker_fiber: row.get(3)?,
+                available_shannons: read_shannons(row.get(4)?, 4)?,
+                fiat_currency: row.get(5)?,
+                price_per_ckb: row.get(6)?,
+                min: row.get(7)?,
+                max: row.get(8)?,
+                status: row.get(9)?,
+                hold_secs: read_u64(row.get(10)?, 10)?,
+                reserved_shannons: 0,
+                payment_method: row.get(11)?,
+            })
+        })
+        .optional()?;
+    let Some(mut order) = order else {
+        return Ok(None);
+    };
+    order.reserved_shannons = reserved_shannons_for(conn, &order.id)?;
+    Ok(Some(order))
 }
 
 fn open_states() -> Vec<&'static str> {

@@ -281,3 +281,184 @@ fn a_negative_balance_is_not_read_as_zero() {
         .unwrap();
     assert!(db.get_order("order").is_err());
 }
+
+#[test]
+fn schema_migrates_to_v3_and_creates_indexes() {
+    let db = Db::open_in_memory().unwrap();
+    let conn = db.conn.lock().unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 3);
+    let idx_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(idx_count, 10);
+}
+
+#[test]
+fn outbox_enqueue_due_retry_and_delete() {
+    let db = Db::open_in_memory().unwrap();
+    let item = crate::types::Outbound::TradeRecord(crate::types::TradeRecord {
+        trade_id: "t1".into(),
+        seller_nostr: "seller".into(),
+        buyer_nostr: "buyer".into(),
+        fiat_amount: "100".into(),
+        fiat_currency: "USD".into(),
+        outcome: crate::types::OUTCOME_SETTLED.into(),
+        resolution: crate::types::RESOLUTION_SELLER_RELEASE.into(),
+    });
+    let reply = crate::types::Outbound::Reply {
+        to: "buyer".into(),
+        envelope: crate::types::Envelope::new(crate::types::SETTLED).with_trade("t1"),
+    };
+    db.enqueue_outbounds(&[item, reply]).unwrap();
+
+    let now = crate::util::unix_now();
+    let due = db.due_outbounds(now + 1, 10).unwrap();
+    assert_eq!(due.len(), 2);
+
+    db.bump_outbound_retry(due[0].0, now).unwrap();
+    let due_immediately = db.due_outbounds(now, 10).unwrap();
+    assert_eq!(due_immediately.len(), 1);
+    assert_eq!(due_immediately[0].0, due[1].0);
+
+    let due_after_backoff = db.due_outbounds(now + 10, 10).unwrap();
+    assert_eq!(due_after_backoff.len(), 2);
+
+    db.delete_outbound(due[0].0).unwrap();
+    db.delete_outbound(due[1].0).unwrap();
+    assert!(db.due_outbounds(now + 1000, 10).unwrap().is_empty());
+}
+
+#[test]
+fn due_outbounds_drops_unreadable_payload_and_keeps_the_rest() {
+    let db = Db::open_in_memory().unwrap();
+    {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO outbound_queue (payload, created_at, attempts, next_retry_at)
+             VALUES ('not-json', 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+    }
+    let reply = crate::types::Outbound::Reply {
+        to: "buyer".into(),
+        envelope: crate::types::Envelope::new(crate::types::SETTLED).with_trade("t1"),
+    };
+    db.enqueue_outbounds(&[reply]).unwrap();
+    let now = crate::util::unix_now();
+    let due = db.due_outbounds(now + 1, 10).unwrap();
+    assert_eq!(due.len(), 1);
+    let left: i64 = {
+        let conn = db.conn.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM outbound_queue", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(left, 1);
+}
+
+#[tokio::test]
+async fn replaying_an_event_keeps_the_same_order_and_take() {
+    let db = Db::open_in_memory().unwrap();
+    let event = "gift-wrap-1".to_string();
+    super::ACTION_EVENT
+        .scope(event, async {
+            let mut first = sample_order(200_000_000);
+            first.id = "order-a".into();
+            let stored = db.insert_order(&first).unwrap();
+            assert_eq!(stored.id, "order-a");
+            let mut again = first.clone();
+            again.id = "order-b".into();
+            let replayed = db.insert_order(&again).unwrap();
+            assert_eq!(replayed.id, "order-a");
+
+            let mut take = sample_trade(100_000_000);
+            take.order_id = "order-a".into();
+            take.id = "trade-a".into();
+            let committed = db.commit_take(&take).unwrap();
+            assert_eq!(committed.id, "trade-a");
+            let mut second = take.clone();
+            second.id = "trade-b".into();
+            let replayed_take = db.commit_take(&second).unwrap();
+            assert_eq!(replayed_take.id, "trade-a");
+        })
+        .await;
+    let orders = db.orders().unwrap();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].available_shannons, 100_000_000);
+    assert!(db.get_trade("trade-b").unwrap().is_none());
+    assert!(db.get_trade("trade-a").unwrap().is_some());
+}
+
+#[test]
+fn forget_unsealed_events_keeps_sealed_ids() {
+    let db = Db::open_in_memory().unwrap();
+    assert!(db.mark_event("open").unwrap());
+    assert!(db.mark_event("done").unwrap());
+    db.seal_event("done").unwrap();
+    assert_eq!(db.forget_unsealed_events().unwrap(), 1);
+    assert!(db.mark_event("open").unwrap());
+    assert!(!db.mark_event("done").unwrap());
+    db.seal_event("done").unwrap();
+    db.unmark_event("done").unwrap();
+    assert!(!db.mark_event("done").unwrap());
+}
+
+#[test]
+fn bind_hold_and_payout_and_transition_state_are_conditional() {
+    let db = Db::open_in_memory().unwrap();
+    db.insert_order(&sample_order(200_000_000)).unwrap();
+    let mut trade = sample_trade(100_000_000);
+    trade.state = Phase::WaitingInvoice.as_str().into();
+    trade.hold_payment_hash = None;
+    db.commit_take(&trade).unwrap();
+
+    db.bind_hold_and_payout(
+        "trade",
+        "0xhash",
+        "fibt1hold",
+        1_700_000_000,
+        "fibt1pay",
+        3_600_000,
+    )
+    .unwrap();
+    let bound = db.get_trade("trade").unwrap().unwrap();
+    assert_eq!(bound.state, Phase::WaitingHold.as_str());
+    assert_eq!(bound.hold_payment_hash.as_deref(), Some("0xhash"));
+    assert_eq!(bound.hold_invoice.as_deref(), Some("fibt1hold"));
+    assert_eq!(bound.payout_invoice.as_deref(), Some("fibt1pay"));
+    assert_eq!(bound.final_tlc_expiry_delta_ms, Some(3_600_000));
+
+    // Second bind fails because trade is no longer in waiting-invoice.
+    assert!(
+        db.bind_hold_and_payout(
+            "trade",
+            "0xhash2",
+            "fibt1h2",
+            1_700_000_001,
+            "fibt1p2",
+            3_600_000
+        )
+        .is_err()
+    );
+
+    // Conditional transition succeeds only from allowed states.
+    assert!(
+        !db.transition_trade_state("trade", &[Phase::Releasing], Phase::Settled)
+            .unwrap()
+    );
+    assert!(
+        db.transition_trade_state("trade", &[Phase::WaitingHold], Phase::Releasing)
+            .unwrap()
+    );
+    assert!(
+        db.transition_trade_state("trade", &[Phase::Releasing], Phase::Settled)
+            .unwrap()
+    );
+}

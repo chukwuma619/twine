@@ -53,6 +53,7 @@ struct FakeFiber {
     probe_preimage: StdMutex<bool>,
     udt: StdMutex<bool>,
     hold_amount: StdMutex<u128>,
+    cancelled_hashes: StdMutex<Vec<String>>,
 }
 
 impl FakeFiber {
@@ -84,6 +85,7 @@ impl FakeFiber {
             probe_preimage: StdMutex::new(false),
             udt: StdMutex::new(false),
             hold_amount: StdMutex::new(0),
+            cancelled_hashes: StdMutex::new(Vec::new()),
         }
     }
 }
@@ -116,8 +118,16 @@ impl InvoiceRpc for FakeFiber {
             status: self.status.lock().expect("status").clone(),
         })
     }
-    async fn cancel_invoice(&self, _: &str) -> Result<InvoiceInfo> {
-        bail!("unused")
+    async fn cancel_invoice(&self, payment_hash: &str) -> Result<InvoiceInfo> {
+        self.cancelled_hashes
+            .lock()
+            .expect("cancelled")
+            .push(payment_hash.to_string());
+        Ok(InvoiceInfo {
+            invoice: String::new(),
+            payment_hash: payment_hash.to_string(),
+            status: "Cancelled".into(),
+        })
     }
     async fn settle_invoice(&self, _: &str, _: &str) -> Result<()> {
         let status = self.status.lock().expect("status").clone();
@@ -3717,4 +3727,238 @@ async fn my_trades_returns_only_the_caller() {
     let reserved = engine.db.get_order("order").unwrap().unwrap();
     assert_eq!(reserved.reserved_shannons, 100_000_000);
     assert_eq!(reserved.public().reserved_ckb.as_deref(), Some("1"));
+}
+
+#[tokio::test]
+async fn my_trades_chunks_large_history_and_omits_terminal_invoices() {
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    db.insert_order(&Order {
+        id: "order".into(),
+        side: "sell".into(),
+        maker_nostr: "seller".into(),
+        maker_fiber: "fiber-seller".into(),
+        available_shannons: 100_000_000,
+        fiat_currency: "USD".into(),
+        price_per_ckb: "1000".into(),
+        min: "1000".into(),
+        max: "10000".into(),
+        status: OrderStatus::Open.as_str().into(),
+        hold_secs: crate::constant::HOLD_SECS,
+        reserved_shannons: 0,
+        payment_method: "Bank transfer".into(),
+    })
+    .unwrap();
+
+    let long_invoice = format!("fibt1{}", "q".repeat(900));
+    for i in 0..200 {
+        let state = if i == 199 {
+            Phase::WaitingFiat.as_str()
+        } else {
+            Phase::Settled.as_str()
+        };
+        db.insert_trade(&Trade {
+            id: format!("trade-{i:03}"),
+            order_id: "order".into(),
+            seller_nostr: "seller".into(),
+            seller_fiber: "fiber-seller".into(),
+            buyer_nostr: "buyer".into(),
+            buyer_fiber: "fiber-buyer".into(),
+            fiat_amount: "100000".into(),
+            shannons: 10_000_000_000,
+            state: state.into(),
+            hold_payment_hash: Some(format!("0x{i:064x}")),
+            hold_invoice: Some(long_invoice.clone()),
+            payout_invoice: Some(long_invoice.clone()),
+            payout_payment_hash: None,
+            hold_received_at: Some(1_700_000_000),
+            hold_created_at: Some(1_700_000_000),
+            buyer_fiber_addr: None,
+            hold_expires_at_ms: None,
+            claim_margin_ms: None,
+            final_tlc_expiry_delta_ms: None,
+            fiat_acknowledged: false,
+            fiat_opened: true,
+            fiat_sent_at: None,
+            chat_key_shared: false,
+            release_prompted: false,
+            outcome: None,
+            dispute_status: None,
+            dispute_by: None,
+            resolution: None,
+            seal_challenge: None,
+            coordinator: 0,
+        })
+        .unwrap();
+    }
+
+    let fiber = Arc::new(FakeFiber::new("Received", 10_000_000_000));
+    let engine = Engine::new(db, fiber);
+    let replies = engine
+        .handle("buyer", Envelope::new(crate::types::MY_TRADES))
+        .await
+        .unwrap();
+    assert!(replies.len() >= 2, "expected multiple TRADES chunks");
+
+    let mut seen_ids = Vec::new();
+    for item in replies {
+        let Outbound::Reply { to, envelope } = item else {
+            panic!("expected reply");
+        };
+        assert_eq!(to, "buyer");
+        assert_eq!(envelope.action, crate::types::TRADES);
+        let serialized = serde_json::to_vec(&envelope).unwrap();
+        assert!(
+            serialized.len() <= 48_000,
+            "chunk exceeded NIP-44 safe limit: {}",
+            serialized.len()
+        );
+        let payload: crate::types::TradesPayload = envelope.decode_payload().unwrap();
+        for snap in payload.trades {
+            if snap.trade_id == "trade-199" {
+                assert!(snap.hold_invoice.is_some());
+                assert!(snap.payout_invoice.is_some());
+            } else {
+                assert!(snap.hold_invoice.is_none());
+                assert!(snap.payout_invoice.is_none());
+            }
+            seen_ids.push(snap.trade_id);
+        }
+    }
+    assert_eq!(seen_ids[0], "trade-199");
+    assert_eq!(seen_ids.len(), 200);
+}
+
+#[tokio::test]
+async fn new_order_normalizes_fiat_currency_and_amounts() {
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    let fiber = Arc::new(FakeFiber::new("Open", 10_000_000_000));
+    let engine = Engine::new(db.clone(), fiber);
+    let out = engine
+        .handle(
+            "seller",
+            Envelope::new(NEW_ORDER)
+                .with_payload(NewOrderPayload {
+                    side: "sell".into(),
+                    available_ckb: " 100 ".into(),
+                    fiat_currency: " usd ".into(),
+                    price_per_ckb: " 1000 ".into(),
+                    min: " 100000 ".into(),
+                    max: " 100000 ".into(),
+                    payment_method: "Bank transfer".into(),
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let Outbound::PublicOrder(order) = &out[0] else {
+        panic!("expected public order");
+    };
+    assert_eq!(order.fiat_currency, "USD");
+    assert_eq!(order.price_per_ckb, "1000");
+    assert_eq!(order.min, "100000");
+    assert_eq!(order.max, "100000");
+}
+
+#[tokio::test]
+async fn bind_buyer_hold_cancels_invoice_when_db_bind_fails() {
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    db.insert_order(&Order {
+        id: "order".into(),
+        side: "sell".into(),
+        maker_nostr: "seller".into(),
+        maker_fiber: String::new(),
+        available_shannons: 10_000_000_000,
+        fiat_currency: "USD".into(),
+        price_per_ckb: "1000".into(),
+        min: "100000".into(),
+        max: "100000".into(),
+        status: OrderStatus::Open.as_str().into(),
+        hold_secs: crate::constant::HOLD_SECS,
+        reserved_shannons: 0,
+        payment_method: "Bank transfer".into(),
+    })
+    .unwrap();
+    let trade = Trade {
+        id: "trade-missing".into(),
+        order_id: "order".into(),
+        seller_nostr: "seller".into(),
+        seller_fiber: String::new(),
+        buyer_nostr: "buyer".into(),
+        buyer_fiber: String::new(),
+        fiat_amount: "100000".into(),
+        shannons: 10_000_000_000,
+        state: Phase::WaitingInvoice.as_str().into(),
+        hold_payment_hash: None,
+        hold_invoice: None,
+        payout_invoice: None,
+        payout_payment_hash: None,
+        hold_received_at: None,
+        hold_created_at: None,
+        buyer_fiber_addr: None,
+        hold_expires_at_ms: None,
+        claim_margin_ms: None,
+        final_tlc_expiry_delta_ms: None,
+        fiat_acknowledged: false,
+        fiat_opened: false,
+        fiat_sent_at: None,
+        chat_key_shared: false,
+        release_prompted: false,
+        outcome: None,
+        dispute_status: None,
+        dispute_by: None,
+        resolution: None,
+        seal_challenge: None,
+        coordinator: 0,
+    };
+    let fiber = Arc::new(FakeFiber::new("Open", 10_000_000_000));
+    let engine = Engine::new(db, fiber.clone());
+    // Trade row was not inserted in DB, so bind_hold_and_payout fails after new_hold_invoice.
+    let err = engine
+        .bind_buyer_hold(&trade, "fibt10000000000payout")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no longer waiting"));
+    assert_eq!(
+        fiber.cancelled_hashes.lock().unwrap().as_slice(),
+        &["hash".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn concurrent_hold_and_payout_status_settles_once() {
+    let (engine, fiber) = fake_engine("Received");
+    engine
+        .db
+        .set_payout("trade", "fibt1payout", Some("hash"))
+        .unwrap();
+    engine
+        .db
+        .set_trade_state("trade", Phase::Releasing.as_str())
+        .unwrap();
+    *fiber.payment_status.lock().unwrap() = "Success".into();
+    *fiber.payment_preimage.lock().unwrap() = Some("0xpreimage".into());
+
+    let (hold_res, payout_res) = tokio::join!(
+        engine.on_hold_status("trade"),
+        engine.on_payout_status("trade")
+    );
+    let mut all_outbound = hold_res.unwrap();
+    all_outbound.extend(payout_res.unwrap());
+
+    let settled_count = all_outbound
+        .iter()
+        .filter(
+            |item| matches!(item, Outbound::Reply { envelope, .. } if envelope.action == SETTLED),
+        )
+        .count();
+    let record_count = all_outbound
+        .iter()
+        .filter(|item| matches!(item, Outbound::TradeRecord(_)))
+        .count();
+    assert_eq!(settled_count, 2); // 1 for seller, 1 for buyer (no duplicate!)
+    assert_eq!(record_count, 1);
+    assert_eq!(
+        engine.db.get_trade("trade").unwrap().unwrap().state,
+        Phase::Settled.as_str()
+    );
 }

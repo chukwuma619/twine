@@ -46,15 +46,15 @@ pub(crate) async fn on_new_order<F: FiberRpc + 'static>(
         maker_nostr: canonical_party(sender),
         maker_fiber: String::new(),
         available_shannons: available,
-        fiat_currency: payload.fiat_currency,
-        price_per_ckb: payload.price_per_ckb,
-        min: payload.min,
-        max: payload.max,
+        fiat_currency: payload.fiat_currency.trim().to_ascii_uppercase(),
+        price_per_ckb: payload.price_per_ckb.trim().to_string(),
+        min: payload.min.trim().to_string(),
+        max: payload.max.trim().to_string(),
         status: OrderStatus::Open.as_str().into(),
         hold_secs: crate::constant::HOLD_SECS,
         reserved_shannons: 0,
         payment_method,
     };
-    engine.db.insert_order(&order)?;
+    let order = engine.db.insert_order(&order)?;
     Ok(vec![Outbound::PublicOrder(order.public())])
 }
