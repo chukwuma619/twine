@@ -186,6 +186,54 @@ impl InvoiceRpc for HttpFiber {
     }
 }
 
+impl HttpFiber {
+    /// A normal receive invoice. Fiber keeps the preimage and settles it on payment.
+    /// No payment hash is supplied, so this cannot be used as a trade hold.
+    pub(crate) async fn new_donation_invoice(
+        &self,
+        amount: u128,
+        description: &str,
+        final_expiry_delta_ms: u64,
+        expiry_secs: u64,
+    ) -> Result<InvoiceCreated> {
+        let result = self
+            .call(
+                "new_invoice",
+                Some(json!({
+                    "amount": hex_u128(amount),
+                    "currency": self.currency,
+                    "final_expiry_delta": hex_u64(final_expiry_delta_ms),
+                    "expiry": hex_u64(expiry_secs),
+                    "description": description,
+                })),
+            )
+            .await?;
+        let invoice = &result["invoice"];
+        match invoice.get("currency").and_then(Value::as_str) {
+            Some(got) if got == self.currency => {}
+            Some(got) => {
+                bail!(
+                    "donation invoice currency {got} does not match {}",
+                    self.currency
+                )
+            }
+            None => bail!("donation invoice is missing a currency"),
+        }
+        match hex_amount(invoice.get("amount"))? {
+            Some(got) if got == amount => {}
+            Some(got) => bail!("donation invoice amount {got} does not match {amount}"),
+            None => bail!("donation invoice is missing an amount"),
+        }
+        Ok(InvoiceCreated {
+            invoice: result["invoice_address"]
+                .as_str()
+                .ok_or_else(|| anyhow!("new_invoice missing invoice_address"))?
+                .to_string(),
+            payment_hash: payment_hash_from_invoice(invoice)?,
+        })
+    }
+}
+
 fn payment_hash_from_invoice(invoice: &Value) -> Result<String> {
     invoice
         .pointer("/data/payment_hash")

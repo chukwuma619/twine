@@ -243,6 +243,51 @@ pub fn parse_decimal(value: &str, field: &'static str) -> Result<Decimal, Amount
     Ok(parsed)
 }
 
+/// Donation amount in CKB. Exact shannons, at least 1,000 CKB, and small enough to store.
+pub fn parse_donation_ckb(raw: &str) -> Result<u128, AmountError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 20 {
+        return Err(AmountError::Invalid("amount_ckb"));
+    }
+    if !trimmed
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        || trimmed.matches('.').count() > 1
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+    {
+        return Err(AmountError::Invalid("amount_ckb"));
+    }
+    let (whole, frac) = match trimmed.split_once('.') {
+        Some((whole, frac)) => (whole, frac),
+        None => (trimmed, ""),
+    };
+    if whole.is_empty() || whole.len() > 11 || frac.len() > 8 {
+        return Err(AmountError::Invalid("amount_ckb"));
+    }
+    if whole.len() > 1 && whole.starts_with('0') {
+        return Err(AmountError::Invalid("amount_ckb"));
+    }
+    let whole: u128 = whole
+        .parse()
+        .map_err(|_| AmountError::Invalid("amount_ckb"))?;
+    let frac_shannons = if frac.is_empty() {
+        0
+    } else {
+        format!("{frac:0<8}")
+            .parse()
+            .map_err(|_| AmountError::Invalid("amount_ckb"))?
+    };
+    let shannons = whole
+        .checked_mul(SHANNONS_PER_CKB)
+        .and_then(|value| value.checked_add(frac_shannons))
+        .ok_or(AmountError::Invalid("amount_ckb"))?;
+    if shannons < crate::constant::MIN_DONATION_SHANNONS || shannons > i64::MAX as u128 {
+        return Err(AmountError::Invalid("amount_ckb"));
+    }
+    Ok(shannons)
+}
+
 pub fn ckb_to_shannons(ckb: Decimal) -> Result<u128, AmountError> {
     let shannons = (ckb * Decimal::from(SHANNONS_PER_CKB))
         .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
@@ -508,6 +553,25 @@ mod tests {
         assert_eq!(odd.seller_shannons, 1);
         assert_eq!(coordinator_fee_shannons(100_000_000, 0), 0);
         assert_eq!(coordinator_fee_shannons(100_000_000, 10), 10_000_000);
+    }
+
+    #[test]
+    fn donation_amounts_are_exact_shannons() {
+        assert_eq!(parse_donation_ckb("1000").unwrap(), 100_000_000_000);
+        assert_eq!(parse_donation_ckb(" 1000.5 ").unwrap(), 100_050_000_000);
+        assert_eq!(
+            parse_donation_ckb("10000.00000001").unwrap(),
+            1_000_000_000_001
+        );
+        assert!(parse_donation_ckb("999.99999999").is_err());
+        assert!(parse_donation_ckb("0.5").is_err());
+        assert!(parse_donation_ckb("0").is_err());
+        assert!(parse_donation_ckb("92233720369").is_err());
+        assert!(parse_donation_ckb("01").is_err());
+        assert!(parse_donation_ckb("1.").is_err());
+        assert!(parse_donation_ckb("1e2").is_err());
+        assert!(parse_donation_ckb("+10").is_err());
+        assert!(parse_donation_ckb("1.123456789").is_err());
     }
 
     #[test]

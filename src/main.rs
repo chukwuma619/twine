@@ -55,6 +55,17 @@ async fn main() -> Result<()> {
         &config.rpc_token,
     )?);
     pin_fiber_node(&db, fiber.as_ref()).await?;
+    let donation = match config.donate.clone() {
+        Some(donate) => {
+            let listener = twine_daemon::donate::bind(donate.addr).await?;
+            info!(addr = %donate.addr, "donation listener");
+            Some((donate, listener))
+        }
+        None => {
+            info!("donation listener is off");
+            None
+        }
+    };
     let mut engine = Engine::new(db.clone(), fiber.clone());
     engine.set_operator(config.admin.clone(), Some(keys.public_key().to_hex()));
     engine.set_coordinator(config.coordinator);
@@ -63,6 +74,20 @@ async fn main() -> Result<()> {
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     spawn_shutdown_listener(shutdown_tx);
+    if let Some((donate, listener)) = donation {
+        let currency = config.invoice_currency.clone();
+        let db = db.clone();
+        let fiber = fiber.clone();
+        let shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                twine_daemon::donate::serve(listener, donate.token, currency, db, fiber, shutdown)
+                    .await
+            {
+                warn!(%error, "donation listener stopped");
+            }
+        });
+    }
 
     let polling = Arc::new(Mutex::new(HashSet::new()));
     engine.bind_polls_with_shutdown(client.clone(), keys.clone(), polling, shutdown_rx.clone());

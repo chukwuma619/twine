@@ -73,6 +73,8 @@ twine-app ──NIP-44──► Nostr relays ◄──NIP-44── twine-daemon 
      ▲                    │                         │
      │                    │                         └── SQLite
      └──── FCM wake ── twine-push (watches #p tags)
+
+twine-web server ──bearer token──► 127.0.0.1:8231 /donate ──JSON-RPC──► fnn
 ```
 
 Traders pay holds and receive payouts on their own Fiber nodes, often via [Fiber Studio](https://getfiberstudio.com). The hub node is where hold invoices are locked. Wallets open channels to it. The daemon pays the buyer's invoice. It does not open, fund, or rebalance a channel. Routing budget that a direct channel does not spend stays in the hub channel. Both halves of the coordinator, when one is set, stay there only after that payout settles the hold.
@@ -93,6 +95,10 @@ Export these before `cargo run`. On a VPS, systemd loads the same variables. See
 | `TWINE_ADMIN` | no | Nostr pubkey allowed to add, remove, and change solvers. Hex or `npub`. Empty means nobody can appoint a solver, so disputes are refused. |
 | `TWINE_COORDINATOR_FEE` | no | Percent of the trade the hub collects. `10` is 10%. Default `0`. The maximum is `10`. Published on kind `31421` as `coordinator`. The app shows that percentage. Split in half: the buyer invoices less, the seller locks more. The percent is saved on the trade when it opens. The hub keeps both halves only after the buyer is paid. |
 | `TWINE_DB` | no | SQLite path. Default `./twine.db`. |
+| `TWINE_DONATE_TOKEN` | no | Bearer secret for the website server. Unset leaves donations off. At least 32 characters, no whitespace. Generate with `openssl rand -hex 32`. This is not `TWINE_RPC_TOKEN`. |
+| `TWINE_DONATE_BIND` | no | Loopback address for donation invoices. Default `127.0.0.1:8231`. Any other address is refused. |
+
+The website server sets `TWINE_DONATE_URL` to that address, for example `http://127.0.0.1:8231`, and the same `TWINE_DONATE_TOKEN`. Neither name is `NEXT_PUBLIC_`, so the browser does not receive them.
 | `TWINE_COINGECKO_API_KEY` | no | Demo key sent as `x-cg-demo-api-key`. Empty uses the keyless API, which shares an IP rate limit. |
 | `RUST_LOG` | no | Tracing filter. Default `info`. |
 
@@ -119,6 +125,7 @@ make e2e-down   # stop nodes
 | `src/app/` | One file per action a client sends. |
 | `src/engine/` | The trade. `hold.rs`, `route.rs`, and `payout.rs` split the work. `rules.rs` is the shared answers. |
 | `src/state.rs` | Which actor may act in which phase. |
+| `src/donate.rs` | Loopback listener. The website creates a Fiber receive invoice here. |
 | `src/db/` | SQLite. Schema in `mod.rs`, one file per table. |
 | `src/fiber/` | Fiber JSON-RPC and invoice parsing. |
 | `src/nostr.rs` | Gift wrap, relays, and the public events this daemon signs. |

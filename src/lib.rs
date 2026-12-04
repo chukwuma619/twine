@@ -1,6 +1,7 @@
 mod app;
 mod constant;
 pub mod db;
+pub mod donate;
 pub mod engine;
 mod env;
 pub mod fiber;

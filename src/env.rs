@@ -1,10 +1,11 @@
 use crate::constant::{
-    DEFAULT_DB_PATH, DEV_INVOICE_CURRENCY, MAINNET_INVOICE_CURRENCY, MAX_COORDINATOR,
-    TESTNET_INVOICE_CURRENCY,
+    DEFAULT_DB_PATH, DEV_INVOICE_CURRENCY, DONATION_TOKEN_MIN_LEN, MAINNET_INVOICE_CURRENCY,
+    MAX_COORDINATOR, TESTNET_INVOICE_CURRENCY,
 };
 use crate::fiber::require_rpc_url;
 use anyhow::{Context, Result, bail};
 use nostr_sdk::prelude::PublicKey;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 fn canonical_pubkey(value: &str, name: &str) -> Result<Option<String>> {
@@ -28,6 +29,24 @@ pub struct Config {
     pub db_path: PathBuf,
     pub admin: Option<String>,
     pub coordinator: u64,
+    pub donate: Option<DonateConfig>,
+}
+
+/// Loopback donate listener. The token is the website server's bearer secret.
+#[derive(Clone)]
+pub struct DonateConfig {
+    pub token: String,
+    pub addr: SocketAddr,
+}
+
+impl std::fmt::Debug for DonateConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DonateConfig")
+            .field("addr", &self.addr)
+            .field("token", &"redacted")
+            .finish()
+    }
 }
 
 impl Config {
@@ -63,6 +82,7 @@ impl Config {
             Err(_) => None,
         };
         let coordinator = coordinator_from_env()?;
+        let donate = donate_from_env()?;
         Ok(Self {
             network,
             invoice_currency: currency,
@@ -73,8 +93,43 @@ impl Config {
             db_path,
             admin,
             coordinator,
+            donate,
         })
     }
+}
+
+/// `TWINE_DONATE_TOKEN` unset or blank leaves the listener off.
+/// A present token must be long, and `TWINE_DONATE_BIND` must be loopback.
+pub fn donate_from_env() -> Result<Option<DonateConfig>> {
+    let Ok(raw) = std::env::var("TWINE_DONATE_TOKEN") else {
+        return Ok(None);
+    };
+    parse_donate(
+        Some(&raw),
+        std::env::var("TWINE_DONATE_BIND").ok().as_deref(),
+    )
+}
+
+pub fn parse_donate(token: Option<&str>, bind: Option<&str>) -> Result<Option<DonateConfig>> {
+    let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) else {
+        return Ok(None);
+    };
+    if token.len() < DONATION_TOKEN_MIN_LEN || token.chars().any(char::is_whitespace) {
+        bail!(
+            "TWINE_DONATE_TOKEN must be at least {DONATION_TOKEN_MIN_LEN} characters and contain no whitespace"
+        );
+    }
+    let bind = bind.unwrap_or("127.0.0.1:8231").trim();
+    let addr: SocketAddr = bind.parse().with_context(|| {
+        format!("TWINE_DONATE_BIND must be a socket address like 127.0.0.1:8231, got {bind}")
+    })?;
+    if !addr.ip().is_loopback() {
+        bail!("TWINE_DONATE_BIND must be loopback (127.0.0.1 or ::1), got {addr}");
+    }
+    Ok(Some(DonateConfig {
+        token: token.to_string(),
+        addr,
+    }))
 }
 
 /// `TWINE_COORDINATOR_FEE`. Unset or blank is 0. Above [MAX_COORDINATOR] is refused.
@@ -138,6 +193,28 @@ mod tests {
         );
         assert!(canonical_pubkey("  ", "TWINE_ADMIN").unwrap().is_none());
         assert!(canonical_pubkey("not-a-key", "TWINE_ADMIN").is_err());
+    }
+
+    #[test]
+    fn donation_listener_stays_off_until_a_long_token_is_set() {
+        assert!(super::parse_donate(None, None).unwrap().is_none());
+        assert!(super::parse_donate(Some("  "), None).unwrap().is_none());
+        assert!(super::parse_donate(Some("short-token"), None).is_err());
+        let token = "0123456789abcdef0123456789abcdef";
+        let donate = super::parse_donate(Some(token), None).unwrap().unwrap();
+        assert_eq!(donate.addr.to_string(), "127.0.0.1:8231");
+        assert_eq!(donate.token, token);
+        assert!(
+            super::parse_donate(Some(token), Some("0.0.0.0:8231"))
+                .unwrap_err()
+                .to_string()
+                .contains("loopback")
+        );
+        assert!(super::parse_donate(Some(token), Some("not-an-address")).is_err());
+        let local = super::parse_donate(Some(token), Some("[::1]:9"))
+            .unwrap()
+            .unwrap();
+        assert!(local.addr.ip().is_loopback());
     }
 
     #[test]

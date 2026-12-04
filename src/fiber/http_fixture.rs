@@ -440,3 +440,34 @@ async fn list_channels_fixture_drives_capacity_and_open_first_inbound_hold() {
     assert_eq!(seen[0].body["params"][0]["include_closed"], false);
     assert_eq!(seen[1].body["params"][0]["include_closed"], true);
 }
+
+#[tokio::test]
+async fn a_donation_invoice_is_a_normal_receive_with_an_expiry() {
+    let fixture = Fixture::serve(dispatch);
+    let fiber = fixture.fiber();
+    let created = fiber
+        .new_donation_invoice(
+            100_000_000,
+            crate::constant::DONATION_DESCRIPTION,
+            crate::constant::MIN_TLC_EXPIRY_LIMIT_MS,
+            crate::constant::INVOICE_EXPIRY_SECS,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.invoice, "fibt1qqhold");
+    assert_eq!(created.payment_hash, PAYMENT_HASH);
+    let seen = fixture.seen();
+    let params = &seen[0].body["params"][0];
+    assert_eq!(params["amount"], "0x5f5e100");
+    assert_eq!(params["currency"], "Fibt");
+    assert!(params.get("payment_hash").is_none());
+    assert_eq!(params["description"], "Twine donation");
+    assert_eq!(
+        params["expiry"],
+        crate::util::hex_u64(crate::constant::INVOICE_EXPIRY_SECS)
+    );
+    assert_eq!(
+        params["final_expiry_delta"],
+        crate::util::hex_u64(crate::constant::MIN_TLC_EXPIRY_LIMIT_MS)
+    );
+}

@@ -21,8 +21,11 @@ A current Ubuntu VPS with systemd is enough. Add 4 GB of swap before the Rust co
 | 22/tcp | public | SSH |
 | 8230/tcp | public | Fiber peer-to-peer. Wallets open channels here. |
 | 8229/tcp | `127.0.0.1` | Fiber JSON-RPC. The daemon is the only client. |
+| 8231/tcp | `127.0.0.1` | Donation invoices, and only when `TWINE_DONATE_TOKEN` is set. Do not open this port in the firewall. |
 
-The daemon has no listening port. It opens outbound websockets to `TWINE_RELAYS`, and the Fiber node opens outbound HTTPS to its CKB RPC.
+The daemon opens outbound websockets to `TWINE_RELAYS`, and the Fiber node opens outbound HTTPS to its CKB RPC. Traders never connect to the daemon.
+
+Donations are a separate loopback listener. Leave `TWINE_DONATE_TOKEN` unset until the website is ready. Then set it to a long random secret and keep `TWINE_DONATE_BIND` on `127.0.0.1`. The website server sets `TWINE_DONATE_URL=http://127.0.0.1:8231` and the same `TWINE_DONATE_TOKEN`, and sends that token as `Authorization: Bearer` to `POST /donate`. Those website variables are not `NEXT_PUBLIC_`. The browser never sees that secret or the Fiber biscuit. Do not publish port 8231. If the site runs on another machine, reach the listener through a private tunnel, still over the bearer token.
 
 ## Prepare the VPS
 
@@ -216,6 +219,10 @@ TWINE_RPC=http://127.0.0.1:8229
 TWINE_RPC_TOKEN=${RPC_TOKEN}
 TWINE_DB=/opt/twine/twine.db
 TWINE_ADMIN=
+# Empty leaves the donation listener off. At least 32 characters, no whitespace.
+# The website uses this same value, plus TWINE_DONATE_URL=http://127.0.0.1:8231
+TWINE_DONATE_TOKEN=
+TWINE_DONATE_BIND=127.0.0.1:8231
 EOF
 chmod 600 .env
 unset NOSTR_SECRET RPC_TOKEN
@@ -260,7 +267,7 @@ The first successful RPC call pins that Fiber pubkey in SQLite. Restarting again
 
 ## Already deployed
 
-A host that already has Fiber and `twine` running does not repeat the CKB key, Fiber, RPC token, or Daemon sections. Leave `/opt/twine/.env`, `twine.db`, and `fiber-node/` where they are. Rewriting `.env` would mint a new daemon `npub`.
+A host that already has Fiber and `twine` running does not repeat the CKB key, Fiber, RPC token, or Daemon sections. Leave `/opt/twine/.env`, `twine.db`, and `fiber-node/` where they are. Rewriting `.env` would mint a new daemon `npub`. To turn donations on, add `TWINE_DONATE_TOKEN` to that file and restart `twine`. Set the same token and `TWINE_DONATE_URL` on the website.
 
 On the VPS:
 

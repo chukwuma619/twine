@@ -1,3 +1,4 @@
+mod donations;
 mod events;
 mod node;
 mod orders;
@@ -5,6 +6,8 @@ mod outbox;
 mod preimage;
 mod solvers;
 mod trades;
+
+pub(crate) use donations::Donation;
 
 #[cfg(test)]
 mod tests;
@@ -141,6 +144,14 @@ impl Db {
                 pubkey TEXT PRIMARY KEY,
                 permission TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS donations (
+                payment_hash TEXT PRIMARY KEY,
+                invoice TEXT NOT NULL,
+                shannons INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                paid_at INTEGER
+            );
             CREATE TABLE IF NOT EXISTS outbound_queue (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 payload TEXT NOT NULL,
@@ -163,6 +174,10 @@ impl Db {
         if version < 3 {
             migrate_v3(&conn)?;
             conn.pragma_update(None, "user_version", 3)?;
+        }
+        if version < 4 {
+            migrate_v4(&conn)?;
+            conn.pragma_update(None, "user_version", 4)?;
         }
         Ok(())
     }
@@ -289,6 +304,18 @@ fn migrate_v3(conn: &Connection) -> Result<()> {
         CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_source_event
             ON trades(source_event) WHERE source_event IS NOT NULL;
         ",
+    )?;
+    Ok(())
+}
+
+fn migrate_v4(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "donations", "paid_at")? {
+        conn.execute("ALTER TABLE donations ADD COLUMN paid_at INTEGER", [])?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_donations_unpaid_expiry
+            ON donations(expires_at) WHERE paid_at IS NULL",
+        [],
     )?;
     Ok(())
 }
